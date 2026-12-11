@@ -9,6 +9,7 @@ from app.db.repository import Repository
 from app.core.models import make_model
 from app.core.preflight import HealthStatus, preflight
 from app.repositories.welfares import WelfareRepository
+from app.rag.tools.hybrid import HybridWelfareSearch
 from app.services.intent_service import IntentService
 from app.services.sessions import SessionService, WriteScope as SessionWriteScope
 from app.services.conversations import ConversationService, WriteScope as ConversationWriteScope
@@ -42,7 +43,10 @@ class Runtime:
         self.welfares = (
             None
             if self.db is None
-            else WelfareService(WelfareRepository(self.db), self.settings)
+            else WelfareService(
+                WelfareRepository(self.db), self.settings,
+                hybrid=HybridWelfareSearch(self.db, self.settings.ollama_base_url, self.settings.llm_timeout_seconds),
+            )
         )
 
         self.agent = AgentService(
