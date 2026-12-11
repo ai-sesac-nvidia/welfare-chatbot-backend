@@ -26,32 +26,25 @@ logger = logging.getLogger('uvicorn.error')
 
 
 class MessageService:
-    _MAX_CALL_STATES = 500
-
     def __init__(self, repo: MessageRepository, agent: AgentService) -> None:
         self.repo = repo
         self.agent = agent
         self._tasks: dict[UUID, tuple[UUID, asyncio.Task[MessageResponse]]] = {}
-        # 대화 단위 누적 상태(CallState) 캐시
-        # TODO(Phase 2 - DB): conversations.metadata(JSONB) 컬럼 추가 합의 후 from_metadata/to_metadata DB 영속화 연결
-        self._call_states: dict[UUID, CallState] = {}
 
-    # 대화 ID별 CallState 조회·생성 (재시작 시 DB history의 과거 user 발화에서 프로필 슬롯 자동 복원)
     def _get_or_init_call_state(
         self, conversation_id: UUID, history: list[tuple[str, str]]
     ) -> CallState:
-        state = self._call_states.get(conversation_id)
-        if state is None:
-            if len(self._call_states) >= self._MAX_CALL_STATES:
-                self._call_states.pop(next(iter(self._call_states)))
-            state = CallState(call_id=str(conversation_id))
-            seeded = None
-            for role, text in history:
-                if role == 'user' and text:
-                    seeded = merge_slots(seeded, extract_slots_rule(text))
-            if seeded is not None:
-                state.sync_slot_states(seeded, source='inferred')
-            self._call_states[conversation_id] = state
+        state = self.repo.call_state(conversation_id)
+        if state is not None:
+            return state
+
+        state = CallState(call_id=str(conversation_id))
+        seeded = None
+        for role, text in history:
+            if role == 'user' and text:
+                seeded = merge_slots(seeded, extract_slots_rule(text))
+        if seeded is not None:
+            state.sync_slot_states(seeded, source='inferred')
         return state
 
     def list(self, conversation_id: UUID) -> list[MessageResponse]:
@@ -163,8 +156,11 @@ class MessageService:
 
         try:
             history = await run_in_threadpool(self.repo.history, conversation_id, user.sequence_no)
-            call_state = self._get_or_init_call_state(conversation_id, history)
+            call_state = await run_in_threadpool(self._get_or_init_call_state, conversation_id, history)
             answer = await self._answer(user, assistant, history, call_state, emit)
+            completed = await run_in_threadpool(
+                self.repo.transition, conversation_id, assistant.id, MessageStatus.COMPLETED, answer, call_state,
+            )
         except Exception as exc:
             failed = await run_in_threadpool(
                 self.repo.transition, conversation_id, assistant.id, MessageStatus.FAILED,
@@ -172,9 +168,6 @@ class MessageService:
             if failed is None:
                 return await self._get_required(conversation_id, assistant.id)
             raise llm_error(exc) from exc
-        completed = await run_in_threadpool(
-            self.repo.transition, conversation_id, assistant.id, MessageStatus.COMPLETED, answer,
-        )
         return completed or await self._get_required(conversation_id, assistant.id)
 
     async def _answer(
