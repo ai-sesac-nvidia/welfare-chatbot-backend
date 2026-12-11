@@ -4,7 +4,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import func, select, update
 
-from app.db.checkpoints import load_channels, save_channels
+from app.repositories.checkpoints import load_channels, save_channels
 from app.db.connection import Database
 from app.models.conversation import Conversation
 from app.models.session import ClientSession
