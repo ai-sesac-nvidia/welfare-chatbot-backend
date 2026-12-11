@@ -16,6 +16,7 @@ def make_model(settings: Settings) -> ChatOllama:
         base_url=settings.ollama_base_url,
         client_kwargs={"timeout": settings.llm_timeout_seconds},
         temperature=0.25,
+        num_gpu=settings.ollama_num_gpu,
         num_ctx=settings.ollama_num_ctx,
         num_predict=1200,
         reasoning=False,
