@@ -88,14 +88,14 @@ DB 연결과 LLM 설정이 정상이라면 HTTP 200과 다음 응답을 받습�
   "llm": "available",
   "llm_live_verified": true,
   "device": "cpu",
-  "ollama_device": "cpu"
+  "ollama_device": "auto"
 }
 ```
 
 `/health`는 DB 연결과 Ollama `/api/show`의 모델 응답을 확인합니다.
 `DEVICE=auto`는 시작 시 CUDA, MPS 순서로 텐서 연산을 검증하고, 사용 가능한 가속기가 없으면 CPU를 선택합니다.
 `cpu`, `cuda`, `mps`를 직접 지정할 수 있습니다. 임베딩과 재정렬에는 검증한 장치를 사용합니다.
-CPU에서는 Ollama의 GPU 오프로딩을 끄고, CUDA 또는 MPS에서는 Ollama 서버가 GPU 오프로딩을 결정합니다.
+`DEVICE=cpu`를 명시하면 Ollama의 GPU 오프로딩을 끕니다. `auto`, `cuda`, `mps`에서는 Ollama 서버가 오프로딩을 결정합니다.
 
 Ollama 모델의 실제 응답은 프로젝트에서 사용하는 팩토리를 호출해 별도로 확인합니다.
 
