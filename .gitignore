@@ -13,3 +13,6 @@ wheels/
 !.env.example
 
 outputs
+
+# Local RAG turn traces
+/.rag-debug/
