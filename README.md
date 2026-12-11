@@ -85,12 +85,17 @@ DB 연결과 LLM 설정이 정상이라면 HTTP 200과 다음 응답을 받습�
 {
   "db": "ready",
   "database": "welfare_chatbot",
-  "llm": "configured",
-  "llm_live_verified": false
+  "llm": "available",
+  "llm_live_verified": true,
+  "device": "cpu",
+  "ollama_device": "cpu"
 }
 ```
 
-`/health`는 DB에 연결해 현재 DB 이름을 확인하고, LLM 모델 이름과 서버 주소가 설정되어 있는지 확인합니다. Ollama에 실제 요청을 보내지 않으므로 `llm_live_verified`는 항상 `false`입니다.
+`/health`는 DB 연결과 Ollama `/api/show`의 모델 응답을 확인합니다.
+`DEVICE=auto`는 시작 시 CUDA, MPS 순서로 텐서 연산을 검증하고, 사용 가능한 가속기가 없으면 CPU를 선택합니다.
+`cpu`, `cuda`, `mps`를 직접 지정할 수 있습니다. 임베딩과 재정렬에는 검증한 장치를 사용합니다.
+CPU에서는 Ollama의 GPU 오프로딩을 끄고, CUDA 또는 MPS에서는 Ollama 서버가 GPU 오프로딩을 결정합니다.
 
 Ollama 모델의 실제 응답은 프로젝트에서 사용하는 팩토리를 호출해 별도로 확인합니다.
 
@@ -152,11 +157,21 @@ ngram BM25를 실행하고, 두 순위를 Reciprocal Rank Fusion으로 합칩니
 
 서버에 PostgreSQL 버전에 맞는 `vector`와 `pg_search` 확장이 필요합니다.
 `pg_search`는 `shared_preload_libraries`에 추가한 뒤 PostgreSQL을 재시작해야 합니다.
-Ollama 임베딩 모델을 내려받아 최초 색인을 만들거나, 복지 원본 갱신 후 같은 명령으로 갱신합니다.
+`EMBEDDING_MODEL`과 `RERANKER_MODEL`에는 Hugging Face 모델 ID 또는 로컬 모델 디렉터리를 사용합니다.
+`EMBEDDING_MODEL`을 비우면 하이브리드 모드에서는 BM25만 사용합니다. `RERANKER_MODEL`을 비우면 재정렬을 생략합니다.
+
+| `RAG_SEARCH_MODE` | 검색 방식 |
+| --- | --- |
+| `hybrid` | BM25와 임베딩 순위 결합 |
+| `bm25` | BM25만 사용 |
+| `embedding` | 임베딩만 사용. `EMBEDDING_MODEL` 필수 |
+| `none` | 기존 복지 DB 검색 사용 |
+
+선택한 색인을 사용할 수 없으면 사용 가능한 검색 방식으로 진행하고, 둘 다 사용할 수 없으면 기존 복지 DB 검색을 사용합니다.
+모델을 바꾸거나 복지 원본을 갱신한 뒤 색인을 다시 구축합니다.
 
 ```sh
-ollama pull bge-m3
-uv run python -m app.rag.build_index
+./scripts/reindex_welfare.sh
 ```
 
 갱신은 변경된 문서의 임베딩만 다시 계산하고, 전체 문서 반영은 한 트랜잭션으로 처리합니다.
@@ -171,7 +186,7 @@ uv run python -m app.rag.build_index
 ## 시나리오 평가
 
 `evals/data/user_scenarios_v1.0.jsonl`을 직접 읽어 시나리오별로 새 통화 상태를
-만들고, 사용자 발화를 순서대로 실제 턴 그래프에 전달합니다. 문장 전체 일치 대신
+만들고, 사용자 발화를 순서대로 실제 메시지 HTTP API에 전달합니다. 문장 전체 일치 대신
 기대 상태 7개 필드와 필수·금지 문구, 이관 요약의 줄 수, 텍스트 그래프의 출구를
 검사합니다. 흐름(A)과 안전(B) 통과율을 따로 출력합니다.
 
@@ -182,8 +197,10 @@ uv run python -m tests.test_user_scenarios --live --fast
 uv run python -m tests.test_user_scenarios --live
 ```
 
-첫 명령은 DB와 Ollama 없이 평가 데이터와 채점 로직을 검사합니다. `--live`는
-현재 DB와 Ollama를 사용하며, 실패가 있으면 종료 코드 1을 반환합니다. 인사,
+첫 명령은 DB와 Ollama 없이 평가 데이터와 채점 로직을 검사합니다. `--live` 실행 전 같은 작업 디렉터리에서 `uv run python -m app.main`으로 서버를 시작합니다.
+평가기는 기본적으로 `http://127.0.0.1:8000`에 접속하며, `--api-url`로 주소를 지정할 수 있습니다.
+HTTP 응답의 메시지 ID와 서버의 로컬 `.rag-debug/` 파일을 연결해 내부 상태를 채점합니다.
+실패가 있으면 종료 코드 1을 반환합니다. 인사,
 침묵 타이머, P6·TTS, SIP BYE 등 음성 연동이 필요한 항목은 UAT로 출력합니다.
 
 실제 실행은 시나리오 원문 전체, 예상 응답, 관측한 실제 응답, 상태와 불일치를
@@ -191,5 +208,5 @@ uv run python -m tests.test_user_scenarios --live
 새 파일의 위치를 지정할 수 있습니다.
 
 `--live` 평가는 실행된 턴마다 `.rag-debug/`에 상세 JSON도 저장합니다.
-Markdown의 **턴 실행 JSON** 링크에서 입력과 직전 대화, 예상 응답, 실제 응답,
+Markdown의 **턴 실행 JSON** 링크에서 입력, 실제 응답,
 상태 변화, 실행 노드, 호출한 모델 프롬프트와 검색 결과를 확인할 수 있습니다.
