@@ -111,6 +111,7 @@ class AgentService:
             debug, response.status, route=result["route"], exit_code=result["exit_code"],
             turn_id=final_state.turn_id, output=response.model_dump(mode="json"),
             call_state=final_state.model_dump(mode="json"),
+            decision=decision.model_dump(mode="json") if decision else None,
         )
         yield sse_event("delta", {"text": answer})
         yield sse_event("done", response.model_dump(mode="json"))
