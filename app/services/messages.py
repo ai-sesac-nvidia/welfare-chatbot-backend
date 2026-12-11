@@ -157,7 +157,7 @@ class MessageService:
         try:
             history = await run_in_threadpool(self.repo.history, conversation_id, user.sequence_no)
             call_state = await run_in_threadpool(self._get_or_init_call_state, conversation_id, history)
-            answer = await self._answer(user, assistant, history, call_state, emit)
+            answer = await self._answer(user, assistant, history, call_state)
             completed = await run_in_threadpool(
                 self.repo.transition, conversation_id, assistant.id, MessageStatus.COMPLETED, answer, call_state,
             )
@@ -168,19 +168,19 @@ class MessageService:
             if failed is None:
                 return await self._get_required(conversation_id, assistant.id)
             raise llm_error(exc) from exc
+        if completed is not None and emit is not None:
+            emit(sse_event("delta", {"text": answer}))
         return completed or await self._get_required(conversation_id, assistant.id)
 
     async def _answer(
         self, user: MessageResponse, assistant: MessageResponse, history: list[tuple[str, str]],
-        call_state: CallState, emit: Callable[[str], None] | None,
+        call_state: CallState,
     ) -> str:
         async with aclosing(self.agent.ask(
             user.content or '', request_id=str(assistant.id), history=history, call_state=call_state,
         )) as events:
             async for event in events:
                 name, _, payload = event.partition('\ndata: ')
-                if name == 'event: delta' and emit is not None:
-                    emit(event)
                 if name == 'event: done':
                     response = AskResponse.model_validate_json(payload)
                     if response.status == 'completed':
