@@ -46,7 +46,7 @@ def resolve_device(requested: str) -> str:
     raise ServiceError('CONFIG_INVALID', 'device_unavailable')
 
 
-def preflight(settings: Settings, repo: Repository) -> HealthStatus:
+def preflight(settings: Settings, repo: Repository, device: str) -> HealthStatus:
     state = repo.preflight()
     if not settings.llm_configured:
         raise ServiceError('LLM_UNAVAILABLE', 'not_configured')
@@ -61,5 +61,5 @@ def preflight(settings: Settings, repo: Repository) -> HealthStatus:
         raise ServiceError('LLM_UNAVAILABLE', 'model_preflight_failed', True) from exc
     return {
         **state, 'llm': 'available', 'llm_live_verified': True,
-        'device': settings.device, 'ollama_device': 'cpu' if settings.ollama_num_gpu == 0 else 'auto',
+        'device': device, 'ollama_device': 'cpu' if settings.ollama_num_gpu == 0 else 'auto',
     }
