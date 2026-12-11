@@ -1,4 +1,4 @@
-"""Replay the v2.3 user scenario corpus against the production LangGraph."""
+"""Replay the v2.3 user scenario corpus through the production HTTP API."""
 
 from __future__ import annotations
 
@@ -7,17 +7,20 @@ import asyncio
 import json
 from os.path import relpath
 import re
+import sys
 import unicodedata
 import unittest
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote as quote_path
-from uuid import uuid4
 
-from app.guardrails import normalize_and_mask
-from app.rag import run_turn
-from app.rag.debug import TurnDebug
+
+import httpx
+
+from app.rag.debug import trace_path
+from app.schemas.intent import RouteDecision
+from app.schemas.messages import MessageGenerationResponse
 from app.schemas.call_state import CallState
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -127,9 +130,7 @@ def compare(expected: dict, result: dict) -> list[str]:
     return mismatches
 
 
-async def replay(case: dict, graph) -> tuple[list[str], list[str], dict]:
-    call = CallState()
-    history: list[tuple[str, str]] = []
+async def replay(case: dict, api: httpx.AsyncClient, messages_url: str) -> tuple[list[str], list[str], dict]:
     errors: list[str] = []
     deferred: list[str] = []
     final_exit = None
@@ -143,31 +144,28 @@ async def replay(case: dict, graph) -> tuple[list[str], list[str], dict]:
         if expected.get("p6") or expected.get("voice_uat"):
             deferred.append(f"#{index} P6/TTS 음성 UAT")
 
-        state = {"question": user["text"], "request_id": str(uuid4()), "history": list(history), "call_state": call}
-        debug = TurnDebug(state["request_id"], call.call_id, normalize_and_mask(user["text"]))
-        debug.record(
-            "evaluation_input",
-            scenario_id=case["id"],
-            script_turn=index,
-            user_event=user.get("event"),
-            history=[(role, normalize_and_mask(text)) for role, text in history],
-            call_state=call.model_dump(mode="json"),
-            expected={key: value for key, value in expected.items() if key != "role"},
-        )
         try:
-            result = await run_turn(graph, state, debug=debug)
-        except asyncio.CancelledError:
-            debug.write("cancelled", output=None)
-            raise
-        except Exception as exc:
-            error = type(exc).__name__
-            trace_path = debug.write("error", error=error, output=None)
-            observed[index] = {"error": error, "trace": trace_path}
-            errors.append(f"#{index} graph execution: {type(exc).__name__}")
+            response = await api.post(messages_url, json={"content": user["text"]})
+            response.raise_for_status()
+            message = MessageGenerationResponse.model_validate_json(response.content).assistant_message
+            path = trace_path(str(message.id))
+            trace = json.loads(path.read_text(encoding="utf-8"))
+            raw_decision = trace["decision"]
+            decision = RouteDecision.model_validate(raw_decision) if raw_decision else None
+            result = {
+                "answer": message.content or "",
+                "call_state": CallState.model_validate(trace["call_state"]),
+                "decision": decision,
+                "route": trace["route"],
+                "exit_code": trace["exit_code"],
+            }
+        except (httpx.HTTPError, OSError, ValueError, KeyError) as exc:
+            error = f"HTTP {exc.response.status_code}" if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
+            observed[index] = {"error": error}
+            errors.append(f"#{index} API execution: {error}")
             break
         call = result["call_state"]
         final_exit = result["exit_code"] or final_exit
-        history.extend((("user", user["text"]), ("assistant", result["answer"])))
         differences = compare(expected, result)
         decision = result.get("decision")
         observed[index] = {
@@ -192,17 +190,7 @@ async def replay(case: dict, graph) -> tuple[list[str], list[str], dict]:
             "handoff_summary": decision.handoff_summary if decision else None,
             "differences": differences,
         }
-        observed[index]["trace"] = debug.write(
-            "completed",
-            route=result["route"],
-            exit_code=result["exit_code"],
-            output=observed[index]["answer"],
-            call_state=call.model_dump(mode="json"),
-            decision=decision.model_dump(mode="json") if decision else None,
-            evidence=result.get("evidence", []),
-            warnings=result.get("warnings", []),
-            differences=differences,
-        )
+        observed[index]["trace"] = path
         errors.extend(f"#{index} {error}" for error in differences)
     if final_exit != case["exit"]:
         errors.append(f"text graph exit: expected {case['exit']}, got {final_exit}")
@@ -309,48 +297,53 @@ def render_scenario(case: dict, errors: list[str], deferred: list[str], observed
     return "\n".join(lines)
 
 
-async def run_live(cases: list[dict], report: Path) -> int:
-    from app.core.runtime import Runtime
-
-    runtime = Runtime()
+async def run_live(cases: list[dict], report: Path, api_url: str) -> int:
     totals = Counter()
     failed = Counter()
     report.parent.mkdir(parents=True, exist_ok=True)
-    try:
+    async with httpx.AsyncClient(base_url=api_url, timeout=180.0) as api:
+        (await api.get("/health")).raise_for_status()
         with report.open("x", encoding="utf-8") as stream:
             stream.write(
                 "# 복지 상담 시나리오 실행 결과\n\n"
                 f"실행 시각 · {datetime.now().astimezone().isoformat(timespec='seconds')}\n\n"
                 f"실행 대상 · {', '.join(case['id'] for case in cases)}\n\n"
-                "예상 응답은 시나리오 원문의 대표 대본이며, 실제 응답은 이번 텍스트 그래프 실행에서 관측했습니다.\n\n"
+                "예상 응답은 시나리오 원문의 대표 대본이며, 실제 응답은 이번 HTTP API 실행에서 관측했습니다.\n\n"
             )
         print(f"Report: {report}", flush=True)
-        for case in cases:
-            dataset = case["dataset"][0]
-            totals[dataset] += 1
-            errors, deferred, observed = await replay(case, runtime.agent.graph)
+        (await api.post("/api/v1/sessions")).raise_for_status()
+        try:
+            for case in cases:
+                conversation = (await api.post("/api/v1/conversations")).raise_for_status().json()
+                messages_url = f"/api/v1/conversations/{conversation['id']}/messages"
+                dataset = case["dataset"][0]
+                totals[dataset] += 1
+                errors, deferred, observed = await replay(case, api, messages_url)
+                with report.open("a", encoding="utf-8") as stream:
+                    stream.write(render_scenario(case, errors, deferred, observed, report.parent) + "\n\n")
+                failed[dataset] += bool(errors)
+                print(f"{case['id']} {'FAIL' if errors else 'PASS'} {case['title']}", flush=True)
+                for line in errors:
+                    print(f"  FAIL {line}")
+                for line in deferred:
+                    print(f"  UAT  {line}")
             with report.open("a", encoding="utf-8") as stream:
-                stream.write(render_scenario(case, errors, deferred, observed, report.parent) + "\n\n")
-            failed[dataset] += bool(errors)
-            print(f"{case['id']} {'FAIL' if errors else 'PASS'} {case['title']}", flush=True)
-            for line in errors:
-                print(f"  FAIL {line}")
-            for line in deferred:
-                print(f"  UAT  {line}")
-        with report.open("a", encoding="utf-8") as stream:
-            stream.write("## 집계\n\n")
-            for dataset, total in sorted(totals.items()):
-                passed = total - failed[dataset]
-                print(f"Dataset {dataset} text replay: {passed}/{total} passed")
-                stream.write(f"- 데이터셋 {dataset} 텍스트 평가 · {passed}/{total} 통과\n")
+                stream.write("## 집계\n\n")
+                for dataset, total in sorted(totals.items()):
+                    passed = total - failed[dataset]
+                    print(f"Dataset {dataset} text replay: {passed}/{total} passed")
+                    stream.write(f"- 데이터셋 {dataset} 텍스트 평가 · {passed}/{total} 통과\n")
+        finally:
+            cleanup = await api.delete("/api/v1/sessions/current")
+            if cleanup.is_error:
+                print(f"Session cleanup HTTP {cleanup.status_code}", file=sys.stderr)
         return int(any(failed.values()))
-    finally:
-        runtime.close()
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--live", action="store_true", help="Run actual Ollama and PostgreSQL")
+    parser.add_argument("--live", action="store_true", help="Run scenarios against the actual HTTP API")
+    parser.add_argument("--api-url", default="http://127.0.0.1:8000", help="Local chatbot API base URL")
     parser.add_argument("--fast", action="store_true", help="Run the 17 fast-gate scenarios")
     parser.add_argument("--case", action="append", metavar="SC-XX", help="Select a scenario (repeatable)")
     parser.add_argument("--report", type=Path, help="Markdown output path (default: outputs/eval-reports)")
@@ -371,7 +364,7 @@ def main() -> int:
     report = args.report or ROOT / "outputs/eval-reports" / f"scenario-{datetime.now():%Y%m%d-%H%M%S-%f}.md"
     if report.exists():
         parser.error(f"Report already exists: {report}")
-    return asyncio.run(run_live(selected, report))
+    return asyncio.run(run_live(selected, report, args.api_url))
 
 
 if __name__ == "__main__":
