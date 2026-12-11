@@ -782,70 +782,64 @@ def test_v21_revisions() -> None:
     print("  [PASS] v2.1 revisions (r4 boundary, P3/P4 2-stage crisis, P4->P8 masking, Case 1~5, S2/S3, MessageService CallState)")
 
 
-# 라이브 Ollama(qwen3.5:9b) 연동 SSE 종단 테스트 (멀티턴 재질문 해제 + num_ctx 속도 확인)
 def test_live_ollama_sse_e2e() -> None:
-    settings = load_settings()
-    intent_svc = IntentService(settings)
-    agent_svc = AgentService(settings, repo=None, rag_service=None, intent_service=intent_svc)
+    import os
 
-    async def run_all() -> None:
-        # 1) 모호한 지자체 질문 → 재질문 SSE 즉시 반환
-        q1 = "우리 동네 지자체에서 주는 출산지원금 얼마예요?"
-        a1 = await intent_svc.aanalyze(q1)
-        d1 = decide_route(a1, policy=intent_svc.policy)
-        print(f"    Turn1: intent={a1.intent} action={d1.action} ms={a1.latency_ms}ms fq={a1.followup_question}")
-        assert d1.action == "ask_followup"
+    import httpx
 
-        # 2) 지역 보완 2턴 → 이전 슬롯과 합쳐져 추가 재질문 없이 바로 에이전트 스트리밍 진행
-        ev2 = _parse_sse([ev async for ev in agent_svc.ask("경기도 수원시에 살고 있어요", prev_slots=a1.slots)])
-        done2 = AskResponse.model_validate(ev2[-1][1])
-        print(f"    Turn2 SSE done: status={done2.status} len={len(done2.answer)} total_ms={done2.latency_ms}")
-        assert done2.status == "completed" and len(done2.answer) > 20
+    from app.rag.debug import trace_path
+    from app.schemas.intent import RouteDecision
+    from app.schemas.messages import MessageGenerationResponse, MessageStatus
 
-        # 3) 범위 밖 질문 → 거절 안내 SSE + 이전 슬롯 오염 없음 확인
-        a3 = await intent_svc.aanalyze("오늘 서울 날씨 비 오나요?", prev_slots=a1.slots)
-        d3 = decide_route(a3, policy=intent_svc.policy)
-        print(f"    OOS  : intent={a3.intent} action={d3.action} slots={a3.slots.model_dump(exclude_none=True)} ms={a3.latency_ms}ms")
-        assert d3.action == "reject_out_of_scope"
-        assert a3.slots.service_name is None
+    base_url = os.getenv("CHAT_API_URL", "http://127.0.0.1:8000")
+    with httpx.Client(base_url=base_url, timeout=180) as api:
+        api.get("/health").raise_for_status()
+        api.post("/api/v1/sessions").raise_for_status()
 
-        # 4) 다중 슬롯 정상 질의 → num_ctx 통일 후 빠른 발화 분석 + 정상 SSE 응답 확인
-        q4 = "서울 강남구 사는 28세 1인가구 청년이고 010-1234-5678인데 월세 지원 복지 알려줘"
-        a4 = await intent_svc.aanalyze(check_text(q4))
-        print(f"    Multi: intent={a4.intent} ms={a4.latency_ms}ms slots={a4.slots.model_dump(exclude_none=True)}")
-        assert a4.slots.region_sido == "서울특별시" and a4.slots.region_sigungu == "강남구"
-        assert a4.slots.age == 28 and "1인가구" in a4.slots.household_type
+        def new_conversation() -> str:
+            conversation = api.post("/api/v1/conversations").raise_for_status().json()
+            return f"/api/v1/conversations/{conversation['id']}/messages"
 
-        # 5) v2.1 라이브 검증: 사례 3(1차 사정 섞인 금액 문의 -> household_type 되묻기), 일상 관용구 정상 통과, 간접 문맥 위기 즉시 잠금
-        s_v21_c3 = CallState()
-        d_c3 = process_user_turn(
-            "내 집이 1억이고 국민연금 40만 원 받는데 기초연금 얼마 나오냐고!",
-            call_state=s_v21_c3,
-            intent_service=intent_svc,
-        )
-        print(f"    v2.1 Case3 T1: intent={d_c3.analysis.intent} action={d_c3.action} missing={d_c3.analysis.missing_slots} ms={d_c3.analysis.latency_ms}ms")
-        assert d_c3.action == "ask_followup" and d_c3.escalation_rule is None
-        assert d_c3.analysis.missing_slots == ["household_type"]
+        def send(url: str, content: str):
+            response = api.post(url, json={"content": content}, headers={"Accept": "text/event-stream"})
+            response.raise_for_status()
+            events = _parse_sse([part for part in response.text.split("\n\n") if part.startswith("event:")])
+            assert events[0][0] == "started" and events[-1][0] == "done", events[-1]
+            message = MessageGenerationResponse.model_validate(events[-1][1]).assistant_message
+            assert message.status == MessageStatus.COMPLETED
+            trace = json.loads(trace_path(str(message.id)).read_text(encoding="utf-8"))
+            return message.content or "", RouteDecision.model_validate(trace["decision"]), trace
 
-        d_idiom = process_user_turn(
-            "아이고 허리 아파 죽겠네, 무릎인공관절 수술비 좀 알려줘",
-            call_state=CallState(),
-            intent_service=intent_svc,
-        )
-        print(f"    v2.1 Idiom   : intent={d_idiom.analysis.intent} crisis={d_idiom.analysis.crisis_flag} action={d_idiom.action} ms={d_idiom.analysis.latency_ms}ms")
-        assert d_idiom.analysis.crisis_flag == "none" and d_idiom.should_call_agent is True
+        try:
+            url = new_conversation()
+            _, first, _ = send(url, "우리 동네 지자체에서 주는 출산지원금 얼마예요?")
+            assert first.action == "ask_followup"
+            answer, second, _ = send(url, "경기도 수원시에 살고 있어요")
+            assert second.action != "ask_followup" and len(answer) > 20
 
-        s_ctx_live = CallState()
-        d_ctx_live = process_user_turn(
-            "이제 짐 다 정리하고 편히 가려는데 기초연금 해지하면 남은 돈은 가족이 받나요?",
-            call_state=s_ctx_live,
-            intent_service=intent_svc,
-        )
-        print(f"    v2.1 CtxCris : crisis={d_ctx_live.analysis.crisis_flag}/{d_ctx_live.analysis.crisis_rule} action={d_ctx_live.action} lock={s_ctx_live.tier1_locked} ms={d_ctx_live.analysis.latency_ms}ms")
-        assert d_ctx_live.action == "crisis_hotline" and s_ctx_live.tier1_locked is True
+            _, outside, _ = send(url, "오늘 서울 날씨 비 오나요?")
+            assert outside.action == "reject_out_of_scope"
+            assert outside.analysis.slots.service_name is None
 
-    asyncio.run(run_all())
-    print("  [PASS] live Ollama SSE E2E")
+            _, multi, _ = send(new_conversation(), "서울 강남구 사는 28세 1인가구 청년이고 010-1234-5678인데 월세 지원 복지 알려줘")
+            slots = multi.analysis.slots
+            assert slots.region_sido == "서울특별시" and slots.region_sigungu == "강남구"
+            assert slots.age == 28 and "1인가구" in slots.household_type
+
+            _, pension, _ = send(new_conversation(), "내 집이 1억이고 국민연금 40만 원 받는데 기초연금 얼마 나오냐고!")
+            assert pension.action == "ask_followup" and pension.escalation_rule is None
+            assert pension.analysis.missing_slots == ["household_type"]
+
+            _, idiom, _ = send(new_conversation(), "아이고 허리 아파 죽겠네, 무릎인공관절 수술비 좀 알려줘")
+            assert idiom.analysis.crisis_flag == "none" and idiom.should_call_agent
+
+            _, crisis, trace = send(new_conversation(), "이제 짐 다 정리하고 편히 가려는데 기초연금 해지하면 남은 돈은 가족이 받나요?")
+            assert crisis.action == "crisis_hotline" and trace["call_state"]["tier1_locked"]
+        finally:
+            cleanup = api.delete("/api/v1/sessions/current")
+            if cleanup.is_error:
+                print(f"Session cleanup HTTP {cleanup.status_code}", file=sys.stderr)
+    print("  [PASS] live chatbot HTTP SSE E2E")
 
 
 def main() -> None:
@@ -861,7 +855,7 @@ def main() -> None:
     test_v21_revisions()
 
     if "--live" in sys.argv:
-        print("[2] Live Ollama SSE E2E tests")
+        print("[2] Live chatbot HTTP SSE E2E tests")
         test_live_ollama_sse_e2e()
     print("ALL REQUESTED TESTS PASSED!")
 
