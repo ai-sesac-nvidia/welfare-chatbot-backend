@@ -2,7 +2,8 @@
 from sqlalchemy import inspect, select, text
 
 from app.core.settings import load_settings
-from app.db.checkpoints import load_channels, save_channels, setup
+from app.db.checkpoints import setup
+from app.repositories.checkpoints import load_channels, save_channels
 from app.db.connection import Database
 from app.db.encryption import decode_legacy_content
 from app.models.conversation import Conversation
