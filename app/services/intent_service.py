@@ -537,19 +537,24 @@ class IntentService:
         slot_states: Optional[dict[str, str]] = None,
         clarify_count: int = 0,
     ) -> IntentAnalysisResult:
+        from app.rag.debug import record
+
         t0 = time.perf_counter()
         rule_slots = extract_slots_rule(cleaned_text)
 
         fast = self._try_fast_path(cleaned_text, prev_slots, rule_slots, t0)
         if fast is not None:
+            record("intent_fast_path", result=fast.model_dump(mode="json"))
             return fast
 
         payload = self._build_user_payload(cleaned_text, prev_slots, rule_slots, slot_states)
         body = self._build_request_body(payload)
+        record("intent_request", payload=body)
         async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
             resp = await client.post(f"{self.base_url}/api/chat", json=body)
             resp.raise_for_status()
             raw = resp.json()["message"]["content"]
+        record("intent_response", text=raw)
         return self._finalize_result(
             cleaned_text, raw, prev_slots, rule_slots, t0, slot_states=slot_states, clarify_count=clarify_count
         )
