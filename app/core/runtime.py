@@ -1,5 +1,4 @@
 from collections.abc import Callable
-from dataclasses import replace
 
 from langchain_ollama import ChatOllama
 
@@ -31,8 +30,8 @@ class Runtime:
         rag_service: object | None = None,
         intent_service: IntentService | None = None,
     ) -> None:
-        configured = settings or load_settings()
-        self.settings = replace(configured, device=resolve_device(configured.device))
+        self.settings = settings or load_settings()
+        self.device = resolve_device(self.settings.device)
         self.db: Database | None = None
         if repo is None:
             self.db = Database(self.settings)
@@ -47,7 +46,7 @@ class Runtime:
             if self.db is None
             else WelfareService(
                 WelfareRepository(self.db), self.settings,
-                hybrid=HybridWelfareSearch(self.db, self.settings, self.settings.device)
+                hybrid=HybridWelfareSearch(self.db, self.settings, self.device)
                 if self.settings.rag_search_mode != 'none' else None,
             )
         )
@@ -70,7 +69,7 @@ class Runtime:
         self.messages = None if self.db is None else MessageService(MessageRepository(self.db), self.agent)
 
     def health(self) -> HealthStatus:
-        return preflight(self.settings, self.repo)
+        return preflight(self.settings, self.repo, self.device)
 
     def close(self) -> None:
         if self.db:
