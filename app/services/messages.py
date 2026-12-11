@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing
@@ -187,7 +188,9 @@ class MessageService:
                         return response.answer
                     break
                 if name == 'event: error':
-                    break
+                    error = json.loads(payload)['error']
+                    details = error['details']
+                    raise ServiceError(error['code'], details.get('reason'), details.get('retryable', False))
         raise ServiceError('LLM_UNAVAILABLE', 'generation_failed')
 
     async def cancel(self, conversation_id: UUID, message_id: UUID) -> None:
