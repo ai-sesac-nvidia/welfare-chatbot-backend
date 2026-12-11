@@ -9,10 +9,7 @@ CREATE TABLE IF NOT EXISTS public.welfare_search_documents (
     sigungu text NOT NULL,
     body text NOT NULL,
     payload jsonb NOT NULL,
-    embedding_model text NOT NULL,
-    embedding vector(1024) NOT NULL,
+    embedding_model text,
+    embedding vector,
     UNIQUE (source, serv_id, sido, sigungu)
 );
-
-CREATE INDEX IF NOT EXISTS welfare_search_hnsw
-ON public.welfare_search_documents USING hnsw (embedding vector_cosine_ops);
