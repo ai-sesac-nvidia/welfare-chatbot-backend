@@ -10,13 +10,17 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
-from uuid import uuid4
+from hashlib import sha256
 
 from app.core.settings import ROOT
 
 logger = logging.getLogger("uvicorn.error")
 TRACE_DIR = ROOT / ".rag-debug"
 _active: ContextVar[TurnDebug | None] = ContextVar("rag_turn_debug", default=None)
+
+
+def trace_path(request_id: str) -> Path:
+    return TRACE_DIR / f"{sha256(request_id.encode()).hexdigest()}.json"
 
 
 class TurnDebug:
@@ -39,7 +43,7 @@ class TurnDebug:
 
     def write(self, status: str, **fields) -> Path:
         TRACE_DIR.mkdir(mode=0o700, exist_ok=True)
-        destination = TRACE_DIR / f"{uuid4().hex}.json"
+        destination = trace_path(self.data["request_id"])
         temp_path = None
         try:
             with tempfile.NamedTemporaryFile(
