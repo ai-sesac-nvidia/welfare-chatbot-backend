@@ -1,6 +1,8 @@
 from sqlalchemy import func, inspect, select, update
 from sqlalchemy.orm import Session
 
+from app.db.checkpoints import save_channels
+from app.schemas.call_state import CallState
 from app.models.conversation import Conversation
 from app.models.session import ClientSession
 from app.schemas.conversations import (
@@ -74,10 +76,10 @@ class ConversationRepository:
                     return None
 
                 conversation = Conversation(client_session_id=session_id)
-                print(Conversation.metadata is ClientSession.metadata)
-                print(list(Conversation.metadata.tables))
                 session.add(conversation)
                 session.flush()
+                save_channels(conn, conversation.id, messages=[],
+                              call_state=CallState(call_id=str(conversation.id)).model_dump(mode="json"))
 
                 return ConversationListItem(id=conversation.id, title=conversation.title)
 
