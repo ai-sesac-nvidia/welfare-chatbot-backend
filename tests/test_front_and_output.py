@@ -766,7 +766,10 @@ def test_v21_revisions() -> None:
     from uuid import uuid4
     from app.services.messages import MessageService
 
-    msg_svc = MessageService(repo=None, agent=None)  # type: ignore[arg-type]
+    from unittest.mock import Mock
+    repo = Mock()
+    repo.call_state.return_value = None
+    msg_svc = MessageService(repo=repo, agent=None)  # type: ignore[arg-type]
     conv_id = uuid4()
     st_msg = msg_svc._get_or_init_call_state(
         conv_id, [("user", "경기도 수원시 사는 70세 혼자 노인입니다"), ("assistant", "네 확인했습니다.")]
@@ -774,7 +777,8 @@ def test_v21_revisions() -> None:
     assert st_msg.call_id == str(conv_id)
     assert st_msg.slots.region_sido == "경기도" and st_msg.slots.region_sigungu == "수원시"
     assert st_msg.slots.age == 70
-    assert msg_svc._get_or_init_call_state(conv_id, []) is st_msg
+    repo.call_state.return_value = CallState.model_validate(st_msg.model_dump())
+    assert msg_svc._get_or_init_call_state(conv_id, []) == st_msg
     print("  [PASS] v2.1 revisions (r4 boundary, P3/P4 2-stage crisis, P4->P8 masking, Case 1~5, S2/S3, MessageService CallState)")
 
 
