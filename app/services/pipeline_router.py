@@ -442,7 +442,6 @@ def decide_route(
         and call_state.interrupted_topic != analysis.slots.service_name
     ):
         proactive_resume_hint = f"아까 하시던 {call_state.interrupted_topic} 안내도 이어서 도와드릴까요?"
-        call_state.interrupted_topic = None
     return RouteDecision(
         action=action,
         should_call_agent=True,
@@ -611,6 +610,7 @@ def _commit_turn_state(
     pii_masked: bool,
     pii_notice: Optional[str],
     request_id: Optional[str],
+    defer_answer_completion: bool = False,
 ) -> RouteDecision:
     analysis = decision.analysis
     if analysis.topic_changed:
@@ -629,9 +629,10 @@ def _commit_turn_state(
         state.last_missing_slots = []
         topic_key = analysis.slots.service_name or analysis.intent
         state.record_topic_turn(topic_key, stalled=False)
-        state.record_completed_topic(analysis.intent, analysis.slots.service_name)
-        if analysis.intent in ("ask.amount", "ask.eligibility"):
-            state.general_amount_guided = True
+        if not defer_answer_completion:
+            state.record_completed_topic(analysis.intent, analysis.slots.service_name)
+            if analysis.intent in ("ask.amount", "ask.eligibility"):
+                state.general_amount_guided = True
 
     trace = TurnTrace(
         call_id=state.call_id,
@@ -707,16 +708,14 @@ def process_user_turn(
 
 
 # 앞단 전체 흐름(비동기, SSE 에이전트용): 사전 게이트 → 발화 분석 → 3-Tier 분기 → 상태·추적 기록
-async def aprocess_user_turn(
+def prepare_user_turn(
     user_text: str,
     *,
-    prev_slots: Optional[WelfareSlots] = None,
-    call_state: Optional[CallState] = None,
-    intent_service: Optional[IntentService] = None,
-    request_id: Optional[str] = None,
-) -> RouteDecision:
-    service = intent_service or IntentService()
-    state = call_state if call_state is not None else CallState()
+    state: CallState,
+    service: IntentService,
+    prev_slots: Optional[WelfareSlots],
+    request_id: Optional[str],
+) -> tuple[str, bool, Optional[str], dict, Optional[RouteDecision]]:
     if prev_slots is not None and not state.compact_slots():
         state.sync_slot_states(prev_slots)
     state.next_turn()
@@ -725,8 +724,35 @@ async def aprocess_user_turn(
     cleaned_text, pii_masked, pii_notice, early = _run_safety_gate(
         user_text, state, service.policy, request_id
     )
+    return cleaned_text, pii_masked, pii_notice, slots_before, early
+
+
+async def analyze_user_turn(
+    prepared: tuple[str, bool, Optional[str], dict, Optional[RouteDecision]],
+    *,
+    state: CallState,
+    service: IntentService,
+    prev_slots: Optional[WelfareSlots],
+    request_id: Optional[str],
+    defer_answer_completion: bool = False,
+) -> RouteDecision:
+    cleaned_text, pii_masked, pii_notice, slots_before, early = prepared
     if early is not None:
-        return early
+        if not defer_answer_completion or early.escalation_tier != "tier3" or len(cleaned_text) <= 25:
+            return early
+        # 즉시 이관 요청이 다른 문장에 섞이면 더 높은 우선순위인 문맥 위기를 확인한다.
+        try:
+            contextual = await service.aanalyze(cleaned_text, prev_slots=state.slots)
+        except Exception:
+            logger.warning("상담원 이관 전 문맥 판정 실패")
+            return early
+        if contextual.crisis_flag == "none" and contextual.intent != "crisis_emergency":
+            return early
+        decision = decide_route(contextual, policy=service.policy, call_state=state)
+        return _commit_turn_state(
+            state, decision, slots_before=slots_before, pii_masked=pii_masked,
+            pii_notice=pii_notice, request_id=request_id, defer_answer_completion=True,
+        )
 
     # 원칙 3: 직전 재질문에 모름으로 답한 슬롯은 unknown으로 확정
     if state.last_missing_slots and UNKNOWN_REPLY_RE.search(cleaned_text):
@@ -734,8 +760,26 @@ async def aprocess_user_turn(
         state.last_missing_slots = []
 
     effective_prev = state.slots if state.compact_slots() else prev_slots
+    analysis_text = cleaned_text
+    if defer_answer_completion and re.fullmatch(
+        r"(?:네|예|응|좋아요|그래요)[.! ]*|(?:네[, ]+)?(?:이어서 )?알려\s*주세요[.! ]*",
+        cleaned_text.strip(),
+    ):
+        last_reply = state.last_assistant_reply or ""
+        if state.pending_intents and last_reply.endswith(("안내도 들어보시겠어요?", "이어서 확인해 드릴까요?")):
+            pending_intent, _, program = state.pending_intents[0].partition(":")
+            action = {
+                "ask.amount": "지원 금액",
+                "ask.eligibility": "지원 대상",
+                "ask.apply": "신청 방법",
+                "ask.contact": "문의처",
+            }.get(pending_intent, "제도")
+            analysis_text = f"{program} {action} 알려주세요"
+        elif state.interrupted_topic and last_reply.endswith("안내도 이어서 도와드릴까요?"):
+            analysis_text = f"{state.interrupted_topic} 안내 이어서 해 주세요"
+
     analysis = await service.aanalyze(
-        cleaned_text,
+        analysis_text,
         prev_slots=effective_prev,
         slot_states=state.slot_states,
         clarify_count=state.clarify_count,
@@ -748,6 +792,26 @@ async def aprocess_user_turn(
         pii_masked=pii_masked,
         pii_notice=pii_notice,
         request_id=request_id,
+        defer_answer_completion=defer_answer_completion,
+    )
+
+
+# 앞단 전체 흐름(비동기, SSE 에이전트용): 사전 게이트 → 발화 분석 → 3-Tier 분기 → 상태·추적 기록
+async def aprocess_user_turn(
+    user_text: str,
+    *,
+    prev_slots: Optional[WelfareSlots] = None,
+    call_state: Optional[CallState] = None,
+    intent_service: Optional[IntentService] = None,
+    request_id: Optional[str] = None,
+    defer_answer_completion: bool = False,
+) -> RouteDecision:
+    service = intent_service or IntentService()
+    state = call_state if call_state is not None else CallState()
+    prepared = prepare_user_turn(user_text, state=state, service=service, prev_slots=prev_slots, request_id=request_id)
+    return await analyze_user_turn(
+        prepared, state=state, service=service, prev_slots=prev_slots, request_id=request_id,
+        defer_answer_completion=defer_answer_completion,
     )
 
 
