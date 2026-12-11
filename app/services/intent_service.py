@@ -193,6 +193,7 @@ class IntentService:
         raw_url = base_url or (settings.ollama_base_url if settings else DEFAULT_OLLAMA_BASE_URL)
         self.base_url = raw_url.rstrip("/")
         # app/core/models.py의 make_model()과 num_ctx를 통일해 Ollama KV-Cache 재로딩 지연을 방지
+        self.num_gpu = settings.ollama_num_gpu if settings else None
         self.num_ctx = num_ctx or (settings.ollama_num_ctx if settings else DEFAULT_OLLAMA_NUM_CTX)
         self.timeout_sec = timeout_sec or (settings.llm_timeout_seconds if settings else 30.0)
         self.policy = policy or load_intent_policy()
@@ -237,6 +238,8 @@ class IntentService:
             "stream": False,
             "options": {"temperature": 0.0, "num_predict": 420, "num_ctx": self.num_ctx},
         }
+        if self.num_gpu is not None:
+            body["options"]["num_gpu"] = self.num_gpu
         if self.model.startswith("qwen"):
             body["think"] = False
         return body
