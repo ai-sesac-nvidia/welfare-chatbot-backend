@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from app.core.settings import Settings
+    from app.rag.tools.hybrid import HybridWelfareSearch
     from app.repositories.welfares import WelfareRepository
     from app.schemas.intent import WelfareSlots
 
@@ -93,9 +94,12 @@ def _extract_search_tokens(
 
 # 복지서비스 조회·조합·근거 포맷 담당 서비스 (인수인계서 Service 계층)
 class WelfareService:
-    def __init__(self, repo: WelfareRepository, settings: Settings) -> None:
+    def __init__(
+        self, repo: WelfareRepository, settings: Settings, *, hybrid: HybridWelfareSearch | None = None
+    ) -> None:
         self.repo = repo
         self.settings = settings
+        self.hybrid = hybrid
         self.lock = Lock()
         self.schema_verified = False
 
@@ -121,6 +125,11 @@ class WelfareService:
         query: str = "",
         limit: int = 3,
     ) -> list[dict[str, Any]]:
+        if self.hybrid is not None:
+            hits = self.hybrid.search(slots, query=query, limit=limit)
+            if hits is not None:
+                return hits
+
         try:
             self.ensure_schema()
         except Exception:
@@ -196,6 +205,7 @@ class WelfareService:
             "serv_nm": r["serv_nm"],
             "org": r["jur_mnof_nm"] or "중앙부처",
             "region": "전국",
+            "reference_year": r.get("reference_year"),
             "contact": r["contact"] or "129",
             "summary": (r["summary"] or "")[:240],
             "target_detail": (r["target_detail"] or "")[:240],
@@ -212,6 +222,7 @@ class WelfareService:
             "serv_nm": r["serv_nm"],
             "org": r["biz_chr_dept_nm"] or f"{r['ctpv_nm'] or ''} {r['sgg_nm'] or ''}".strip(),
             "region": f"{r['ctpv_nm'] or ''} {r['sgg_nm'] or '광역'}".strip(),
+            "reference_year": None,
             "contact": _extract_detail_contact(r["extra_detail"]) or "관할 주민센터 또는 129",
             "summary": (r["summary"] or "")[:240],
             "target_detail": (r["target_detail"] or "")[:240],
@@ -232,6 +243,8 @@ class WelfareService:
                 f"{idx}. [{h['source']}] {h['serv_nm']} (ID: {h['serv_id']} | 지역: {h['region']} | 기관: {h['org']})",
                 f"   - 요약: {h['summary']}",
             ]
+            if h.get("reference_year"):
+                lines.append(f"   - 기준연도: {h['reference_year']}")
             if h.get("target_detail"):
                 lines.append(f"   - 대상: {h['target_detail']}")
             if h.get("criteria"):
