@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from dataclasses import replace
 
 from langchain_ollama import ChatOllama
 
@@ -7,7 +8,7 @@ from app.core.settings import Settings, load_settings, ROOT
 from app.db.connection import Database
 from app.db.repository import Repository
 from app.core.models import make_model
-from app.core.preflight import HealthStatus, preflight
+from app.core.preflight import HealthStatus, preflight, resolve_device
 from app.repositories.welfares import WelfareRepository
 from app.rag.tools.hybrid import HybridWelfareSearch
 from app.services.intent_service import IntentService
@@ -30,7 +31,8 @@ class Runtime:
         rag_service: object | None = None,
         intent_service: IntentService | None = None,
     ) -> None:
-        self.settings = settings or load_settings()
+        configured = settings or load_settings()
+        self.settings = replace(configured, device=resolve_device(configured.device))
         self.db: Database | None = None
         if repo is None:
             self.db = Database(self.settings)
@@ -45,7 +47,8 @@ class Runtime:
             if self.db is None
             else WelfareService(
                 WelfareRepository(self.db), self.settings,
-                hybrid=HybridWelfareSearch(self.db, self.settings.ollama_base_url, self.settings.llm_timeout_seconds),
+                hybrid=HybridWelfareSearch(self.db, self.settings, self.settings.device)
+                if self.settings.rag_search_mode != 'none' else None,
             )
         )
 
@@ -67,7 +70,6 @@ class Runtime:
         self.messages = None if self.db is None else MessageService(MessageRepository(self.db), self.agent)
 
     def health(self) -> HealthStatus:
-        # Health Check는 실제 모델 로드나 유료 API 호출이 아니다.
         return preflight(self.settings, self.repo)
 
     def close(self) -> None:
