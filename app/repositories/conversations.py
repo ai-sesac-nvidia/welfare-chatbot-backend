@@ -1,7 +1,7 @@
 from sqlalchemy import func, inspect, select, update
 from sqlalchemy.orm import Session
 
-from app.db.checkpoints import save_channels
+from app.repositories.checkpoints import save_channels
 from app.schemas.call_state import CallState
 from app.models.conversation import Conversation
 from app.models.session import ClientSession
