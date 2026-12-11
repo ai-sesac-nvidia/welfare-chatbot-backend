@@ -44,6 +44,11 @@ def create_app(runtime_factory: Callable[[], Runtime] | None = None) -> ChatbotA
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         try:
+            runtime = get_runtime()
+            if db := getattr(runtime, 'db', None):
+                from app.db.bootstrap import ensure_chat_schema
+
+                ensure_chat_schema(db)
             yield
         finally:
             if 'runtime' in holder:
