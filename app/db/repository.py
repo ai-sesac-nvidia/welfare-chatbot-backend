@@ -5,9 +5,6 @@ from sqlalchemy import text
 from app.services.errors import ServiceError
 
 
-TABLES = ('client_sessions', 'conversations', 'messages')
-
-
 # [Data Access] 읽기 전용 DB 조회. SQL Tool은 LLM이 생성한 SQL이 아니라 고정 쿼리와 bind parameter를 사용한다.
 class Repository:
     def __init__(self, db: Database) -> None:
