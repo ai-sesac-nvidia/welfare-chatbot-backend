@@ -171,7 +171,7 @@ ngram BM25를 실행하고, 두 순위를 Reciprocal Rank Fusion으로 합칩니
 모델을 바꾸거나 복지 원본을 갱신한 뒤 색인을 다시 구축합니다.
 
 ```sh
-./scripts/reindex_welfare.sh
+python scripts/reindex_welfare.py
 ```
 
 갱신은 변경된 문서의 임베딩만 다시 계산하고, 전체 문서 반영은 한 트랜잭션으로 처리합니다.
