@@ -26,6 +26,21 @@ class Settings:
     max_model_calls: int = 14
     llm_timeout_seconds: float = 30
     db_timeout_ms: int = 10000
+    device: str = 'auto'
+    embedding_model: str = ''
+    reranker_model: str = ''
+    rag_search_mode: str = 'hybrid'
+    rerank_batch_size: int = 2
+    rerank_max_length: int = 512
+
+    @property
+    def uses_embeddings(self) -> bool:
+        return self.rag_search_mode in ('hybrid', 'embedding') and bool(self.embedding_model)
+
+    @property
+    def ollama_num_gpu(self) -> int | None:
+        return 0 if self.device == 'cpu' else None
+
     @property
     def llm_configured(self) -> bool:
         return bool(self.ollama_base_url and self.llm_model)
@@ -43,6 +58,12 @@ class Settings:
             or not 2 <= self.max_model_calls <= 40
             or not 1 <= self.llm_timeout_seconds <= 120
             or not 1000 <= self.db_timeout_ms <= 60000):
+            raise ServiceError('CONFIG_INVALID')
+        if (self.device not in ('auto', 'cpu', 'cuda', 'mps')
+            or self.rag_search_mode not in ('hybrid', 'bm25', 'embedding', 'none')
+            or (self.rag_search_mode == 'embedding' and not self.embedding_model)
+            or not 1 <= self.rerank_batch_size <= 64
+            or not 4 <= self.rerank_max_length <= 4096):
             raise ServiceError('CONFIG_INVALID')
         return self
 
@@ -62,6 +83,12 @@ def load_settings() -> Settings:
             max_tool_calls=int(os.getenv('MAX_TOOL_CALLS', '4')),
             max_model_calls=int(os.getenv('MAX_MODEL_CALLS', '14')),
             llm_timeout_seconds=float(os.getenv('LLM_TIMEOUT_SECONDS', '30')),
+            device=os.getenv('DEVICE', 'auto').strip().lower(),
+            embedding_model=os.getenv('EMBEDDING_MODEL', '').strip(),
+            reranker_model=os.getenv('RERANKER_MODEL', '').strip(),
+            rag_search_mode=os.getenv('RAG_SEARCH_MODE', 'hybrid').strip().lower(),
+            rerank_batch_size=int(os.getenv('RERANK_BATCH_SIZE', '2')),
+            rerank_max_length=int(os.getenv('RERANK_MAX_LENGTH', '512')),
             db_timeout_ms=int(os.getenv('DB_TIMEOUT_MS', '10000')),
         ).validate()
     except (ValueError, TypeError):
