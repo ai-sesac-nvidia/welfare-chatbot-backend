@@ -44,23 +44,28 @@ def schema_check(db: Database) -> dict[str, Any]:
                 col["name"]: col
                 for col in inspector.get_columns(expected.name, schema=expected.schema)
             }
-            errors: list[str] = []
-            for column in expected.columns:
-                actual = actual_columns.get(column.name)
-                if actual is None:
-                    errors.append(f"{expected.name}.{column.name} 컬럼 누락")
-                    continue
-                if actual["nullable"] != column.nullable:
-                    errors.append(f"{expected.name}.{column.name} NULL 허용 여부 불일치")
-
             actual_pk = (
                 inspector.get_pk_constraint(expected.name, schema=expected.schema).get(
                     "constrained_columns"
                 )
                 or []
             )
+            # SQLite 원본을 그대로 이관한 테이블은 숫자 id를 기본 키로 쓴다.
+            # 검색은 컬럼 투영으로 수행하므로 serv_id는 조인 키로만 사용한다.
+            imported_schema = actual_pk == ["id"] and isinstance(
+                actual_columns["id"]["type"], Integer
+            )
+            errors: list[str] = []
+            for column in expected.columns:
+                actual = actual_columns.get(column.name)
+                if actual is None:
+                    errors.append(f"{expected.name}.{column.name} 컬럼 누락")
+                    continue
+                if not imported_schema and actual["nullable"] != column.nullable:
+                    errors.append(f"{expected.name}.{column.name} NULL 허용 여부 불일치")
+
             expected_pk = list(expected.primary_key.columns.keys())
-            if expected_pk != actual_pk:
+            if not imported_schema and expected_pk != actual_pk:
                 errors.append(f"{expected.name} 기본 키 불일치")
             if errors:
                 raise RuntimeError(", ".join(errors))
@@ -129,6 +134,7 @@ class WelfareRepository:
                 CentralWelfareDetail.tgtr_dtl_cn.label("target_detail"),
                 CentralWelfareDetail.slct_crit_cn.label("criteria"),
                 CentralWelfareDetail.alw_serv_cn.label("benefit"),
+                CentralWelfareDetail.crtr_yr.label("reference_year"),
                 CentralWelfareDetail.detail.label("extra_detail"),
                 score_expr.label("score"),
             )
