@@ -138,7 +138,7 @@ FastAPI가 요청을 받기 전에 현재 스키마의 세션·대화 테이블 
 기본 접속 환경변수와 대상 DB 이름을 사용합니다.
 
 ```sh
-psql -X -v ON_ERROR_STOP=1 -d welfare_chatbot -f app/db/bootstrap.sql
+psql -X -v ON_ERROR_STOP=1 -d welfare_chatbot -f sql/bootstrap.sql
 ```
 
 기존 `messages` 테이블이 있는 환경에서는 위의 대화 이관 명령을 먼저 실행하세요.
