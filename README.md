@@ -142,3 +142,54 @@ psql -X -v ON_ERROR_STOP=1 -d welfare_chatbot -f sql/bootstrap.sql
 ```
 
 기존 `messages` 테이블이 있는 환경에서는 위의 대화 이관 명령을 먼저 실행하세요.
+
+## 복지 하이브리드 검색
+
+`welfare_chatbot`의 중앙·지자체 목록과 상세 데이터를 검색 문서로 정리합니다.
+P7에서 pgvector의 HNSW 코사인 검색과 ParadeDB `pg_search`의 한국어 2글자
+ngram BM25를 실행하고, 두 순위를 Reciprocal Rank Fusion으로 합칩니다.
+지자체 후보는 확인된 시·군·구와 해당 시·도의 광역 사업으로 제한합니다.
+
+서버에 PostgreSQL 버전에 맞는 `vector`와 `pg_search` 확장이 필요합니다.
+`pg_search`는 `shared_preload_libraries`에 추가한 뒤 PostgreSQL을 재시작해야 합니다.
+Ollama 임베딩 모델을 내려받아 최초 색인을 만들거나, 복지 원본 갱신 후 같은 명령으로 갱신합니다.
+
+```sh
+ollama pull bge-m3
+uv run python -m app.rag.build_index
+```
+
+갱신은 변경된 문서의 임베딩만 다시 계산하고, 전체 문서 반영은 한 트랜잭션으로 처리합니다.
+`--vector-only`와 `--bm25-only`로 두 단계의 구축을 따로 실행할 수 있습니다.
+
+턴마다 `.rag-debug/`에 입력, 출력, LangGraph 노드 실행 순서, 실제 분류·생성
+프롬프트, 검색 도구 호출, 후보 점수 및 근거를 담은 JSON 파일 하나를 저장합니다.
+입력 필드에는 마스킹된 발화가 들어가고, 프롬프트는 모델에 전달한 내용이 기록됩니다.
+콘솔의 `rag_debug` 로그에서 실행한 노드와 파일 경로를 확인할 수 있습니다.
+이 디렉터리는 Git에서 제외합니다.
+
+## 시나리오 평가
+
+`evals/data/user_scenarios_v1.0.jsonl`을 직접 읽어 시나리오별로 새 통화 상태를
+만들고, 사용자 발화를 순서대로 실제 턴 그래프에 전달합니다. 문장 전체 일치 대신
+기대 상태 7개 필드와 필수·금지 문구, 이관 요약의 줄 수, 텍스트 그래프의 출구를
+검사합니다. 흐름(A)과 안전(B) 통과율을 따로 출력합니다.
+
+```sh
+uv run python -m tests.test_user_scenarios
+uv run python -m tests.test_user_scenarios --live --case SC-17 --case SC-19
+uv run python -m tests.test_user_scenarios --live --fast
+uv run python -m tests.test_user_scenarios --live
+```
+
+첫 명령은 DB와 Ollama 없이 평가 데이터와 채점 로직을 검사합니다. `--live`는
+현재 DB와 Ollama를 사용하며, 실패가 있으면 종료 코드 1을 반환합니다. 인사,
+침묵 타이머, P6·TTS, SIP BYE 등 음성 연동이 필요한 항목은 UAT로 출력합니다.
+
+실제 실행은 시나리오 원문 전체, 예상 응답, 관측한 실제 응답, 상태와 불일치를
+`outputs/eval-reports/`에 Markdown으로 기록합니다. `--report <경로>`로
+새 파일의 위치를 지정할 수 있습니다.
+
+`--live` 평가는 실행된 턴마다 `.rag-debug/`에 상세 JSON도 저장합니다.
+Markdown의 **턴 실행 JSON** 링크에서 입력과 직전 대화, 예상 응답, 실제 응답,
+상태 변화, 실행 노드, 호출한 모델 프롬프트와 검색 결과를 확인할 수 있습니다.
