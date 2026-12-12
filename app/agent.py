@@ -72,7 +72,10 @@ class AgentService:
         except Exception as exc:
             self._write_debug(debug, "error", error=type(exc).__name__, output=None)
             error = llm_error(exc)
-            logger.warning("상담 턴 실행 실패 diagnostic=%s", safe_diagnostic(error))
+            logger.warning(
+                "상담 턴 실행 실패 request_id=%s diagnostic=%s original_diagnostic=%s",
+                request_id, safe_diagnostic(error), safe_diagnostic(exc) if exc is not error else None,
+            )
             yield sse_event("error", error.envelope())
             return
 
