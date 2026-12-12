@@ -9,6 +9,7 @@ from sqlalchemy import text
 
 from app.rag.debug import record
 from app.rag.tools.embeddings import Embeddings, Reranker
+from app.services.errors import ServiceError
 from app.services.welfares import DB_SIDO_ALIAS, GWANGJU_DISTRICTS, SEARCH_STOPWORDS
 
 if TYPE_CHECKING:
@@ -36,7 +37,11 @@ BM25_SEARCH = text(f"""
     SELECT id, payload, body, pdb.score(id) AS score
     FROM {TABLE}
     WHERE (title ||| :terms OR body ||| :terms) AND {SCOPE}
-    ORDER BY pdb.score(id) DESC, id
+    ORDER BY (CASE WHEN cardinality(CAST(:title_patterns AS text[])) > 0
+                   THEN regexp_replace(lower(title), '[^0-9a-z가-힣]+', '', 'g')
+                        LIKE ANY(CAST(:title_patterns AS text[]))
+                   ELSE FALSE END) DESC,
+             pdb.score(id) DESC, id
     LIMIT :candidates
 """)
 BM25_AVAILABLE = text("SELECT to_regclass('public.welfare_search_bm25') IS NOT NULL")
@@ -63,7 +68,9 @@ class HybridWelfareSearch:
             if settings.reranker_model else None
         )
 
-    def search(self, slots: WelfareSlots, *, query: str, limit: int) -> list[dict] | None:
+    def search(
+        self, slots: WelfareSlots, *, query: str, limit: int, expansions: tuple[str, ...] = (),
+    ) -> list[dict] | None:
         model = self.embeddings.model if self.embeddings else None
         with self.db.read() as conn:
             if not conn.scalar(TABLE_AVAILABLE, {"table": TABLE}):
@@ -87,62 +94,106 @@ class HybridWelfareSearch:
                 regional = False
 
         program = slots.service_name or ""
-        terms = re.findall(r"[0-9A-Za-z가-힣]{2,}", " ".join([program, *slots.query_keywords, query]))
-        terms = list(dict.fromkeys(term for term in terms if term not in SEARCH_STOPWORDS))
-        bm25_available = bool(bm25_available and terms)
-        vector_query = " ".join(part for part in (program, query.strip()) if part) or " ".join(terms[:12])
-        if not bm25_available and not (dimensions and vector_query):
-            return []
+        candidate_limit = max(24, limit * 8)
         params = {
             "regional": regional, "sido": province, "sigungu": district,
-            "terms": " ".join(terms[:12]), "model": model, "candidates": max(24, limit * 8),
+            "model": model, "candidates": candidate_limit,
         }
-
         record("search_scope", province=province, district=district, regional=regional, bm25_available=bm25_available)
-        vector_rows = []
-        if dimensions and vector_query and self.embeddings is not None:
-            record("embedding_request", model=model, query=vector_query)
-            try:
-                vector, = self.embeddings.embed([vector_query], query=True)
-                if len(vector) != dimensions:
-                    raise ValueError("Welfare embedding dimensions changed. Rebuild the search index.")
-                params["query_vector"] = vector
-                record("embedding_response", model=model, dimensions=len(vector))
-            except (OSError, RuntimeError, ValueError) as exc:
-                logger.warning("복지 질의 임베딩 실패 error=%s", type(exc).__name__)
-                record("embedding_error", error=type(exc).__name__)
-                if not bm25_available:
-                    return None
 
-        with self.db.read() as conn:
-            lexical_rows = conn.execute(BM25_SEARCH, params).all() if bm25_available else []
-            if "query_vector" in params:
-                conn.execute(text("SET LOCAL hnsw.iterative_scan = 'strict_order'"))
-                # Use the ordered HNSW path instead of fetching and sorting the entire scope.
-                conn.execute(text("SET LOCAL enable_sort = off"))
-                vector_rows = conn.execute(VECTOR_SEARCH, params).all()
-
-        record("bm25_search", executed=bool(bm25_available), sql=str(BM25_SEARCH),
-               query=params["terms"], limit=params["candidates"], candidates=[
-            {"id": row.id, "serv_id": row.payload["serv_id"], "title": row.payload["serv_nm"], "score": row.score}
-            for row in lexical_rows
-        ])
-        record("vector_search", executed="query_vector" in params, sql=str(VECTOR_SEARCH),
-               limit=params["candidates"], min_similarity=MIN_COSINE_SIMILARITY, candidates=[
-            {"id": row.id, "serv_id": row.payload["serv_id"], "title": row.payload["serv_nm"],
-             "similarity": 1 - row.distance, "accepted": 1 - row.distance >= MIN_COSINE_SIMILARITY}
-            for row in vector_rows
-        ])
-
-        scores: defaultdict[int, float] = defaultdict(float)
+        best_ranks: dict[str, dict[int, int]] = {"bm25": {}, "vector": {}}
         documents: dict[int, dict] = {}
-        filtered_vectors = [row for row in vector_rows if 1 - row.distance >= MIN_COSINE_SIMILARITY]
         bodies: dict[int, str] = {}
-        for rows in (lexical_rows, filtered_vectors):
-            for rank, row in enumerate(rows, 1):
-                scores[row.id] += 1 / (60 + rank)
-                documents[row.id] = row.payload
-                bodies[row.id] = row.body
+        canonical_ids: set[int] = set()
+        executed: set[str] = set()
+        errors: list[ServiceError] = []
+        canonical_query = query.strip()
+        if not canonical_query:
+            canonical_query = " ".join(part for part in (program, *slots.query_keywords) if part)
+        compact_query = re.sub(r"[^0-9a-z가-힣]+", "", canonical_query.lower())
+        title_terms = set()
+        if not program:
+            title_terms = {
+                term for keyword in slots.query_keywords
+                if keyword not in SEARCH_STOPWORDS
+                and len(term := re.sub(r"[^0-9a-z가-힣]+", "", keyword.lower())) >= 2
+                and term in compact_query
+            }
+        params["title_patterns"] = [f"%{term}%" for term in sorted(title_terms)]
+        embedding_failed = False
+        for query_index, search_query in enumerate(dict.fromkeys((canonical_query, *expansions[:2]))):
+            terms = re.findall(r"[0-9A-Za-z가-힣]{2,}", " ".join([program, search_query, *slots.query_keywords]))
+            terms = " ".join(list(dict.fromkeys(term for term in terms if term not in SEARCH_STOPWORDS))[:12])
+            vector_query = search_query
+            query_params = {**params, "terms": terms}
+            if dimensions and vector_query and self.embeddings is not None:
+                record("embedding_request", model=model, query=vector_query)
+                try:
+                    vector, = self.embeddings.embed([vector_query], query=True)
+                    if len(vector) != dimensions:
+                        raise ValueError("Welfare embedding dimensions changed. Rebuild the search index.")
+                    query_params["query_vector"] = vector
+                    record("embedding_response", model=model, dimensions=len(vector))
+                except (OSError, RuntimeError, ValueError) as exc:
+                    embedding_failed = True
+                    logger.warning("복지 질의 임베딩 실패 error=%s", type(exc).__name__)
+                    record("embedding_error", error=type(exc).__name__)
+
+            channels = (
+                ("bm25", BM25_SEARCH, bm25_available and bool(terms)),
+                ("vector", VECTOR_SEARCH, "query_vector" in query_params),
+            )
+            for channel, statement, enabled in channels:
+                if not enabled:
+                    continue
+                try:
+                    with self.db.read() as conn:
+                        if channel == "vector":
+                            conn.execute(text("SET LOCAL hnsw.iterative_scan = 'strict_order'"))
+                            # Use the ordered HNSW path instead of sorting the entire scope.
+                            conn.execute(text("SET LOCAL enable_sort = off"))
+                        rows = conn.execute(statement, query_params).all()
+                except ServiceError as exc:
+                    errors.append(exc)
+                    record("search_channel_error", channel=channel, query_index=query_index)
+                    continue
+                executed.add(channel)
+                candidates = []
+                for row in rows:
+                    candidate = {"id": row.id, "serv_id": row.payload["serv_id"], "title": row.payload["serv_nm"]}
+                    if channel == "vector":
+                        similarity = 1 - row.distance
+                        candidate.update(similarity=similarity, accepted=similarity >= MIN_COSINE_SIMILARITY)
+                    else:
+                        candidate["score"] = row.score
+                    candidates.append(candidate)
+                record(
+                    f"{channel}_search", executed=True, sql=str(statement), query_index=query_index,
+                    query=terms if channel == "bm25" else vector_query, limit=candidate_limit, candidates=candidates,
+                    **({"min_similarity": MIN_COSINE_SIMILARITY} if channel == "vector" else {}),
+                )
+                accepted = (
+                    (row for row in rows if 1 - row.distance >= MIN_COSINE_SIMILARITY)
+                    if channel == "vector" else rows
+                )
+                ranks = best_ranks[channel]
+                for rank, row in enumerate(accepted, 1):
+                    ranks[row.id] = min(rank, ranks.get(row.id, rank))
+                    documents[row.id] = row.payload
+                    bodies[row.id] = row.body
+                    if query_index == 0:
+                        canonical_ids.add(row.id)
+
+        if not executed:
+            if errors:
+                raise errors[0]
+            if embedding_failed:
+                record("search_fallback", reason="query_embedding_failed")
+                return None
+        scores: defaultdict[int, float] = defaultdict(float)
+        for ranks in best_ranks.values():
+            for doc_id, rank in ranks.items():
+                scores[doc_id] += 1 / (60 + rank)
 
         program_terms = [
             re.sub(r"[^0-9a-z가-힣]+", "", part.lower())
@@ -150,24 +201,30 @@ class HybridWelfareSearch:
         ]
         program_terms = [term for term in program_terms if len(term) >= 2]
         matched = {}
+        keyword_matches = {}
         for doc_id, document in documents.items():
             title = re.sub(r"[^0-9a-z가-힣]+", "", document["serv_nm"].lower())
             matched[doc_id] = max(
                 (2 if title == term else int(term in title) for term in program_terms),
                 default=0,
             )
+            keyword_matches[doc_id] = sum(term in title for term in title_terms)
 
         matching_ids = [doc_id for doc_id in documents if matched[doc_id]]
         eligible = matching_ids or list(documents)
-        ranked = sorted(eligible, key=lambda doc_id: (-matched[doc_id], -scores[doc_id], doc_id))
-        if self.reranker and vector_query and ranked:
-            candidates = ranked[:params["candidates"]]
+        ranked = sorted(eligible, key=lambda doc_id: (
+            -matched[doc_id], -keyword_matches[doc_id], -scores[doc_id], doc_id not in canonical_ids, doc_id,
+        ))
+        if self.reranker and canonical_query and ranked:
+            candidates = ranked[:candidate_limit]
             try:
                 relevance = dict(zip(
-                    candidates, self.reranker.score(vector_query, [bodies[doc_id] for doc_id in candidates]),
+                    candidates, self.reranker.score(canonical_query, [bodies[doc_id] for doc_id in candidates]),
                     strict=True,
                 ))
-                ranked = sorted(candidates, key=lambda doc_id: (-matched[doc_id], -relevance[doc_id]))
+                ranked = sorted(candidates, key=lambda doc_id: (
+                    -matched[doc_id], -keyword_matches[doc_id], -relevance[doc_id],
+                ))
                 record("rerank", model=self.reranker.model, candidates=len(candidates))
             except (OSError, RuntimeError, ValueError) as exc:
                 logger.warning("복지 재정렬 실패 error=%s", type(exc).__name__)
@@ -177,12 +234,10 @@ class HybridWelfareSearch:
         if matching_ids:
             # 한 제도군에서 중앙 기준과 지역 추가 지원이 함께 검색된 경우 중앙이 먼저다.
             selected.sort(key=lambda doc_id: documents[doc_id]["source"] != "중앙부처")
-        method = "vector"
-        if bm25_available:
-            method = "hybrid" if "query_vector" in params else "bm25"
+        method = "hybrid" if len(executed) == 2 else next(iter(executed), "vector")
         record("rank_fusion", method="rrf", k=60, ranked=[
             {"id": doc_id, "serv_id": documents[doc_id]["serv_id"], "score": scores[doc_id],
-             "program_match": matched[doc_id]}
+             "program_match": matched[doc_id], "title_keyword_matches": keyword_matches[doc_id]}
             for doc_id in ranked
         ], selected=selected)
         return [{**documents[doc_id], "retrieval": method} for doc_id in selected]
