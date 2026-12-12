@@ -6,14 +6,25 @@ from app.guardrails.input_guard import INDIRECT_INJECTION_LINE
 from app.guardrails.output_guard import FALLBACK_FORBIDDEN_CLAIM_MSG
 from app.policies.prompts import WELFARE_SYSTEM_PROMPT
 from app.rag.debug import record
+from app.rag.queries import expand, recent_programs, refers_to_context, rewrite
 from app.rag.state import TurnState
 from app.rag.tools.welfare_db import search_welfare
+from app.schemas.intent import INFO_INTENTS, extract_all_services_rule, extract_search_topic_keywords
 from app.services.pipeline_router import analyze_user_turn, finalize_assistant_output, prepare_user_turn
 
 logger = logging.getLogger("uvicorn.error")
 
 UNKNOWN_ANSWER = "자료에서 확인하기 어렵습니다. 보건복지상담센터 129에 문의해 주세요."
 EXITS = {"answer": "E1", "unknown": "E2", "handoff_t1": "E5", "handoff_t2": "E3", "handoff_t3": "E4"}
+
+
+def _masked_log_value(value: str | None) -> str | None:
+    if not value:
+        return None
+    try:
+        return normalize_and_mask(value)
+    except GuardrailError:
+        return "[redacted]"
 
 
 class TurnNodes:
@@ -40,6 +51,15 @@ class TurnNodes:
         return {"prepared": prepared, "question": ""}
 
     async def route(self, state: TurnState) -> dict:
+        call = state["call_state"]
+        clarify_count = call.clarify_count
+        cleaned_text = state["prepared"][0]
+        programs = []
+        if refers_to_context(cleaned_text) and not (
+            extract_all_services_rule(cleaned_text) or extract_search_topic_keywords(cleaned_text)
+        ):
+            programs = recent_programs(state["history"])
+        referenced_program = programs[0] if len(programs) == 1 and not call.slots.service_name else None
         decision = await analyze_user_turn(
             state["prepared"],
             prev_slots=state.get("prev_slots"),
@@ -47,7 +67,12 @@ class TurnNodes:
             service=self.intent_service,
             request_id=state["request_id"],
             defer_answer_completion=True,
+            referenced_program=referenced_program,
         )
+        if referenced_program and call.slots.service_name == referenced_program:
+            call.slot_states["service_name"] = "inferred"
+            if decision.turn_trace is not None:
+                decision.turn_trace["slot_states"]["service_name"] = "inferred"
         if decision.escalation_tier and decision.escalation_rule and not decision.handoff_summary:
             decision.handoff_summary = state["call_state"].build_handoff_summary(
                 decision.analysis.cleaned_text,
@@ -57,7 +82,7 @@ class TurnNodes:
             )
 
         record("routing_decision", decision=decision.model_dump(mode="json"))
-        result = {"decision": decision}
+        result = {"decision": decision, "clarify_count_before_route": clarify_count, "recent_programs": programs}
         if decision.escalation_tier:
             result.update(route=f"handoff_t{decision.escalation_tier[-1]}", answer=decision.direct_response)
         elif decision.action == "safety_check":
@@ -69,15 +94,100 @@ class TurnNodes:
         elif not decision.should_call_agent:
             route = "answer" if decision.action == "direct_reply" else "unknown"
             result.update(route=route, answer=decision.direct_response or UNKNOWN_ANSWER)
+        elif decision.analysis.intent == "ctrl.repeat" and call.last_assistant_reply:
+            result["evidence"] = []
         return result
+
+    def resolve_context(self, state: TurnState) -> dict:
+        decision = state["decision"]
+        analysis = decision.analysis
+        request_id = state["request_id"]
+        if (
+            analysis.intent not in INFO_INTENTS
+            or analysis.slots.service_name
+            or extract_search_topic_keywords(analysis.cleaned_text)
+            or not refers_to_context(analysis.cleaned_text)
+        ):
+            logger.info(
+                "pre_retrieval request_id=%s stage=resolve_context intent=%s outcome=%s service_name=%r",
+                request_id, analysis.intent, "resolved" if analysis.slots.service_name else "not_required",
+                _masked_log_value(analysis.slots.service_name),
+            )
+            return {"decision": decision}
+
+        call = state["call_state"]
+        programs = state["recent_programs"]
+        if len(programs) == 1:
+            program = programs[0]
+            analysis.slots = analysis.slots.model_copy(update={"service_name": program})
+            analysis.pair_id = f"{analysis.intent}:{program}"
+            call.slots = analysis.slots
+            call.slot_states["service_name"] = "inferred"
+            call.record_topic_turn(program, stalled=False)
+            if decision.turn_trace is not None:
+                decision.turn_trace.update(
+                    pair_id=analysis.pair_id, slots_after=call.compact_slots(), slot_states=dict(call.slot_states),
+                )
+            record("context_resolution", service_name=program, source="history")
+            logger.info(
+                "pre_retrieval request_id=%s stage=resolve_context outcome=resolved source=history service_name=%r",
+                request_id, _masked_log_value(program),
+            )
+            return {"decision": decision}
+
+        prior_count = state["clarify_count_before_route"]
+        max_clarify = int(self.intent_service.policy.get("routing_policy", {}).get("max_clarify_turns", 2))
+        if prior_count >= max_clarify or call.slot_states.get("service_name") == "unknown":
+            call.clarify_count = prior_count
+            logger.info("pre_retrieval request_id=%s stage=resolve_context outcome=unresolved", request_id)
+            return {"route": "unknown", "answer": UNKNOWN_ANSWER}
+
+        question = "어떤 복지 제도를 말씀하시는지 제도 이름을 알려주시겠어요?"
+        call.clarify_count = prior_count + 1
+        call.last_missing_slots = ["service_name"]
+        analysis.needs_followup = True
+        analysis.missing_slots = ["service_name"]
+        analysis.followup_question = question
+        decision.action = "ask_followup"
+        decision.should_call_agent = False
+        decision.direct_response = question
+        if decision.turn_trace is not None:
+            decision.turn_trace.update(action=decision.action, missing_slots=analysis.missing_slots)
+        record("context_resolution", outcome="clarify")
+        logger.info(
+            "pre_retrieval request_id=%s stage=resolve_context outcome=clarify candidate_count=%d",
+            request_id, len(programs),
+        )
+        return {"decision": decision, "route": "clarify", "answer": question}
+
+    def rewrite_query(self, state: TurnState) -> dict:
+        decision = state["decision"]
+        analysis = decision.analysis
+        query = rewrite(analysis)
+        if decision.turn_trace is not None:
+            decision.turn_trace["standalone_query"] = query
+        record("query_rewrite", query=query)
+        logger.info(
+            "pre_retrieval request_id=%s stage=rewrite_query query=%r",
+            state["request_id"], _masked_log_value(query),
+        )
+        return {"decision": decision, "search_query": query}
+
+    def expand_query(self, state: TurnState) -> dict:
+        queries = expand(state["decision"].analysis, state["search_query"])
+        record("query_expansion", queries=queries)
+        logger.info(
+            "pre_retrieval request_id=%s stage=expand_query count=%d queries=%r",
+            state["request_id"], len(queries), tuple(_masked_log_value(query) for query in queries),
+        )
+        return {"expanded_queries": queries}
 
     async def retrieve(self, state: TurnState) -> dict:
         analysis = state["decision"].analysis
-        if analysis.intent == "ctrl.repeat":
-            if state["call_state"].last_assistant_reply:
-                return {"evidence": []}
         try:
-            hits = await search_welfare(self.welfare_service, analysis)
+            hits = await search_welfare(
+                self.welfare_service, analysis, query=state["search_query"], expansions=state["expanded_queries"],
+            )
         except Exception as exc:
             record("tool_error", tool="search_welfare", error=type(exc).__name__)
             logger.warning("복지 근거 조회 실패 error=%s", type(exc).__name__)
@@ -112,7 +222,7 @@ class TurnNodes:
         if attempts:
             prompt += "\n이전 초안에 개인 자격 확정 또는 금지된 단정이 있었습니다. 일반 기준만 설명하세요."
         history = [(role, normalize_and_mask(content)) for role, content in state["history"][-8:]]
-        query = normalize_and_mask(analysis.standalone_query or analysis.cleaned_text)
+        query = normalize_and_mask(state.get("search_query") or analysis.standalone_query or analysis.cleaned_text)
         messages = [("system", prompt), *history, ("user", query)]
         model = self.model_factory()
         record("generation_request", attempt=attempts + 1, model=getattr(model, "model", None), messages=messages)
