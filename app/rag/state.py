@@ -12,6 +12,10 @@ class TurnState(TypedDict, total=False):
     call_state: CallState
     prepared: tuple[str, bool, str | None, dict, RouteDecision | None]
     decision: RouteDecision
+    clarify_count_before_route: int
+    recent_programs: list[str]
+    search_query: str
+    expanded_queries: tuple[str, ...]
     evidence: list[dict[str, Any]]
     draft: str
     attempts: int
