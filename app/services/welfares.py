@@ -124,9 +124,10 @@ class WelfareService:
         *,
         query: str = "",
         limit: int = 3,
+        expansions: tuple[str, ...] = (),
     ) -> list[dict[str, Any]]:
         if self.hybrid is not None:
-            hits = self.hybrid.search(slots, query=query, limit=limit)
+            hits = self.hybrid.search(slots, query=query, limit=limit, expansions=expansions)
             if hits is not None:
                 return hits
 
