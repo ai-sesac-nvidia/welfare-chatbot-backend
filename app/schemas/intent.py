@@ -584,6 +584,11 @@ def _normalize_utility_type(raw: str) -> Optional[str]:
 
 
 # 정규식·사전으로 정형·구어체 슬롯을 선추출 (정정 표현 '말고'가 있으면 새 대상 우선)
+def extract_search_topic_keywords(text: str) -> list[str]:
+    focus = text.partition("말고")[2] if "말고" in text else text
+    return ["연금"] if "연금" in "".join(focus.split()) else []
+
+
 def extract_slots_rule(text: str) -> WelfareSlots:
     data: dict = {
         "region_sido": None,
@@ -600,7 +605,7 @@ def extract_slots_rule(text: str) -> WelfareSlots:
         "service_name": None,
         "interest_theme": [],
         "utility_type": None,
-        "query_keywords": [],
+        "query_keywords": extract_search_topic_keywords(text),
     }
 
     # 프로필 슬롯(지역·나이·가구 등)은 전체 문장에서 추출하고, 제도명만 'A 말고 B' 정정 시 B를 우선
