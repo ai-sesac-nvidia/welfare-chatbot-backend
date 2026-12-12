@@ -36,6 +36,7 @@ from app.schemas.intent import (
     load_intent_policy,
     merge_slots,
 )
+from app.services.welfares import SEARCH_STOPWORDS
 
 if TYPE_CHECKING:
     from app.core.settings import Settings
@@ -70,7 +71,7 @@ INTENT_QUERY_SUFFIX = {
 
 # M1: 대명사·생략 발화를 누적 프로필과 현재 용건으로 합쳐 RAG 검색용 자립형 질의로 재작성
 def build_standalone_query(
-    cleaned_text: str, intent: str, slots: WelfareSlots
+    cleaned_text: str, intent: str, slots: WelfareSlots, *, purpose: str | None = None
 ) -> Optional[str]:
     if intent not in INFO_INTENTS and intent != "ctrl.correct":
         return None
@@ -97,11 +98,22 @@ def build_standalone_query(
         parts.append(slots.service_name)
     if slots.utility_type:
         parts.append(f"{slots.utility_type} 요금감면")
-    elif slots.interest_theme and not slots.service_name:
-        parts.append(" ".join(slots.interest_theme))
+    elif not slots.service_name:
+        focus = cleaned_text.split("말고", 1)[-1]
+        compact_text = "".join(focus.casefold().split())
+        explicit_terms = [
+            keyword for keyword in slots.query_keywords
+            if keyword not in SEARCH_STOPWORDS
+            and len(compact_keyword := "".join(keyword.casefold().split())) >= 2
+            and compact_keyword in compact_text
+        ]
+        if explicit_terms:
+            parts.extend(dict.fromkeys(explicit_terms))
+        elif slots.interest_theme:
+            parts.append(" ".join(slots.interest_theme))
     if not parts:
         return cleaned_text
-    suffix = INTENT_QUERY_SUFFIX.get(intent, "")
+    suffix = purpose or INTENT_QUERY_SUFFIX.get(intent, "")
     return " ".join(p for p in (*parts, suffix) if p).strip()
 
 
@@ -424,6 +436,12 @@ class IntentService:
         new_service = rule_slots.service_name or parsed.slots.service_name
         prev_service = prev_slots.service_name if prev_slots is not None else None
         topic_changed = bool(prev_service and new_service and new_service != prev_service)
+        explicit_topic_correction = bool("말고" in cleaned_text and rule_slots.query_keywords)
+        if explicit_topic_correction:
+            topic_changed = True
+            focus = "".join(cleaned_text.split("말고", 1)[1].split())
+            if not rule_slots.service_name and new_service and "".join(new_service.split()) not in focus:
+                parsed.slots.service_name = None
 
         if parsed.intent in NON_SEARCH_INTENTS:
             final_slots = WelfareSlots()
