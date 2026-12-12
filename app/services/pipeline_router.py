@@ -735,6 +735,7 @@ async def analyze_user_turn(
     prev_slots: Optional[WelfareSlots],
     request_id: Optional[str],
     defer_answer_completion: bool = False,
+    referenced_program: str | None = None,
 ) -> RouteDecision:
     cleaned_text, pii_masked, pii_notice, slots_before, early = prepared
     if early is not None:
@@ -760,6 +761,8 @@ async def analyze_user_turn(
         state.last_missing_slots = []
 
     effective_prev = state.slots if state.compact_slots() else prev_slots
+    if referenced_program and not (effective_prev and effective_prev.service_name):
+        effective_prev = (effective_prev or WelfareSlots()).model_copy(update={"service_name": referenced_program})
     analysis_text = cleaned_text
     if defer_answer_completion and re.fullmatch(
         r"(?:네|예|응|좋아요|그래요)[.! ]*|(?:네[, ]+)?(?:이어서 )?알려\s*주세요[.! ]*",
