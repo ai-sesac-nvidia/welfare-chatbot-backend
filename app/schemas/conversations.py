@@ -26,6 +26,11 @@ class ConversationTitleUpdate(BaseModel):
     title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
+class ConversationTopic(BaseModel):
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)]
+    summary: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=400)]
+
+
 class ConversationPagination(BaseModel):
     limit: int = Field(default=20, ge=1, le=100)
     offset: int = Field(default=0, ge=0)

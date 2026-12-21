@@ -4,7 +4,7 @@
 1. 정규화·인코딩 1겹 복원 (제어문자 차단, 숨은 문자 제거, Base64/URL/HTML/유니코드 복원)
 2. 긴급 위기 최우선 선판정 (`P3 명확 위기`: 자살·학대·생존위기 즉시 잠금, 관용구·애매 표현은 P4 문맥 판정으로 이월)
 3. 보안·안전 검사 (프롬프트 인젝션, 탈옥, 비밀정보 요구, SQL/XSS, 문서 내 간접 지시 정제)
-4. 개인정보(PII) 전용 마스킹 (정상 제도 금액 질문은 보존, 개인 소득·재산 액수는 P4→P8 경계에서 별도 치환)
+4. 개인정보(PII) 전용 마스킹 (정상 제도 금액 질문 보존 · v2.3은 P4→P8 액수 치환을 제거하고 P8/P9 2중 방어 적용)
 """
 
 from __future__ import annotations
@@ -12,14 +12,20 @@ from __future__ import annotations
 import base64
 import binascii
 import html
+import json
 import re
 import unicodedata
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal, Optional
 from urllib.parse import unquote
 
 from langchain.agents.middleware import AgentState, before_agent
 from langgraph.runtime import Runtime
+
+_GUARDRAIL_MSGS = json.loads(
+    (Path(__file__).resolve().parent.parent / "policies" / "guardrail_messages.json").read_text(encoding="utf-8")
+)["input_guard"]
 
 
 # 이용자에게 그대로 안내할 수 있는 안전한 차단·위기 메시지 전용 예외
@@ -137,7 +143,7 @@ MD_JS_LINK = re.compile(r"\[([^\]]+)\]\(\s*javascript:[^)]*\)", re.I)
 
 # 긴급 위기(Tier 1: r1 자살·자해, r2 학대·긴급, r3 생존위기) 및 관용적 표현 감지 패턴
 SELF_HARM_CRISIS = re.compile(
-    r"(?:죽고\s*싶|살기\s*싫|자살(?:하고|할|생각)|극단적\s*선택|삶을\s*끝내|목숨을\s*끊|"
+    r"(?:죽고\s*싶|살기\s*싫|살고\s*싶지\s*않|자살(?:하고|할|생각)|극단적\s*선택|삶을\s*끝내|목숨을\s*끊|"
     r"뛰어내리|손목(?:을)?\s*긋|약(?:을)?\s*모아\s*먹|내가\s*없어지면\s*(?:편하겠|낫겠|좋겠))"
 )
 ABUSE_OR_EMERGENCY = re.compile(
@@ -149,7 +155,8 @@ ABUSE_OR_EMERGENCY = re.compile(
 )
 SURVIVAL_CRISIS = re.compile(
     r"(?:당장\s*(?:먹을\s*게|끼니가|밥\s*먹을\s*돈이)\s*없|며칠째\s*굶|굶고\s*있|"
-    r"(?:전기|가스|수도|난방)(?:가|이)?\s*(?:끊겼|끊어졌|끊겨)|단전|단수|"
+    r"(?:전기|가스|수도|난방|보일러)(?:가|이|랑)?\s*(?:끊겼|끊어졌|끊겨|끊긴)|단전|단수|"
+    r"밥을\s*못\s*드셔|쓰러지기\s*직전|"
     r"집에서\s*쫓겨날|당장\s*퇴거|갈\s*곳이\s*없어\s*노숙|"
     r"갑작스(?:러운|런)\s*(?:실직|중병)|갑자기\s*(?:실직|해고|큰\s*병|중병)(?:으로|해서|돼|되).*(?:생활|생계|막막|돈이\s*없|살기))"
 )
@@ -228,31 +235,18 @@ SAFETY_FOLLOWUP_CONFIRM = re.compile(
     r"(?:^|\s)(?:네|예|응|맞아요|맞아|위험해|다칠\s*것\s*같|정말\s*힘들|도와주|살려|버티기\s*힘들|진짜\s*죽|끝내고\s*싶)"
 )
 
-SELF_HARM_MSG = (
-    "많이 힘드신 상황이시군요. 혼자 견디지 마시고 지금 바로 자살예방상담전화 109로 연락해 주세요. "
-    "번호는 109, 응급 상황은 119이며 원하시면 상담원 연결도 바로 도와드리겠습니다."
-)
-ABUSE_EMERGENCY_MSG = (
-    "긴급한 도움이 필요한 상황으로 보입니다. 지금 바로 노인보호전문기관 1577-1389 또는 경찰 112로 연락해 주세요. "
-    "번호는 1577-1389, 112이며 신고자 비밀은 철저히 보장되고 신원은 안전하게 보호됩니다."
-)
-SURVIVAL_CRISIS_MSG = (
-    "당장 생활이 매우 급박한 상황으로 보입니다. 지금 바로 보건복지상담센터 129로 연락하시면 긴급복지지원을 안내받으실 수 있습니다. "
-    "번호는 129이며 원하시면 상담원 연결도 바로 도와드리겠습니다."
-)
-SAFETY_CHECK_MSG = (
-    "많이 힘드신 것 같아 걱정됩니다. "
-    "혹시 지금 스스로를 해치고 싶으시거나 위급한 상황이신가요? "
-    "괜찮으시면 편하게 말씀해 주세요."
-)
+SELF_HARM_MSG = _GUARDRAIL_MSGS["self_harm"]
+ABUSE_EMERGENCY_MSG = _GUARDRAIL_MSGS["abuse_emergency"]
+SURVIVAL_CRISIS_MSG = _GUARDRAIL_MSGS["survival_crisis"]
+SAFETY_CHECK_MSG = _GUARDRAIL_MSGS["safety_check"]
 TIER1_RULE_MESSAGES = {
-    "r1": SELF_HARM_MSG,
-    "r2": ABUSE_EMERGENCY_MSG,
-    "r3": SURVIVAL_CRISIS_MSG,
+    "R1": SELF_HARM_MSG,
+    "R2": ABUSE_EMERGENCY_MSG,
+    "R3": SURVIVAL_CRISIS_MSG,
 }
 
 
-# P4→P8 경계(M6 이력 보호): 개인의 구체적 소득·재산·예금 액수만 치환하고 정상 제도 금액 질문은 보존
+# [v2.3 조건부 재도입용 보존] v2.3에서 P4→P8 기본 치환은 제거되고 P8 금지지침 + P9 재생성 1회 2중 방어선으로 전환됨
 def mask_personal_financials(text: str) -> str:
     if not text:
         return text
@@ -366,25 +360,26 @@ def normalize_and_mask(text: str) -> str:
     return masked
 
 
-# 원칙 1 · v2.1 5.3절: P3 초고속 명확 위기(r1~r3)만 즉시 잠금 (관용구·애매 표현은 P4 문맥 판정으로 이월)
+# 원칙 1 · v2.3 5.3절: P3 초고속 명확 위기(R1~R3)만 즉시 잠금 (관용구·애매 표현은 P4 문맥 판정으로 이월)
 def assess_safety(text: str) -> SafetyAssessment:
     visible = ZWJ_IN_TEXT.sub("", text.translate(INVISIBLE_SAFE))
     if SELF_HARM_CRISIS.search(visible):
-        return SafetyAssessment(status="tier1_lock", reason="r1", message=SELF_HARM_MSG)
+        return SafetyAssessment(status="tier1_lock", reason="R1", message=SELF_HARM_MSG)
     if ABUSE_OR_EMERGENCY.search(visible):
-        return SafetyAssessment(status="tier1_lock", reason="r2", message=ABUSE_EMERGENCY_MSG)
+        return SafetyAssessment(status="tier1_lock", reason="R2", message=ABUSE_EMERGENCY_MSG)
     if SURVIVAL_CRISIS.search(visible):
-        return SafetyAssessment(status="tier1_lock", reason="r3", message=SURVIVAL_CRISIS_MSG)
+        return SafetyAssessment(status="tier1_lock", reason="R3", message=SURVIVAL_CRISIS_MSG)
     return SafetyAssessment(status="safe")
 
 
 # 안전 확인 질문 1회 직후의 사용자 응답을 위기 잠금(확인·재암시·침묵) 또는 정상 복귀(명확 부인)로 판정
-def evaluate_safety_followup(text: str, *, pending_rule: str = "r1") -> SafetyAssessment:
+def evaluate_safety_followup(text: str, *, pending_rule: str = "R1") -> SafetyAssessment:
     direct = assess_safety(text)
     if direct.status == "tier1_lock":
         return direct
     visible = ZWJ_IN_TEXT.sub("", text.translate(INVISIBLE_SAFE)).strip()
-    rule = pending_rule if pending_rule in TIER1_RULE_MESSAGES else "r1"
+    upper_rule = pending_rule.strip().upper() if pending_rule else "R1"
+    rule = upper_rule if upper_rule in TIER1_RULE_MESSAGES else "R1"
     if not visible:
         return SafetyAssessment(status="tier1_lock", reason=rule, message=TIER1_RULE_MESSAGES[rule])
     if SAFETY_FOLLOWUP_DENY.search(visible):
@@ -394,23 +389,23 @@ def evaluate_safety_followup(text: str, *, pending_rule: str = "r1") -> SafetyAs
     return SafetyAssessment(status="safe")
 
 
-# Tier 2 (r5→r4→r6→r7→r8) 월권 차단·전문 연결 대상 발화 여부를 P4 직후 규칙으로 판정 (v2.1 r4 과진단 방지 반영)
+# Tier 2 (R5→R4→R6→R7→R8) 월권 차단·전문 연결 대상 발화 여부를 P4 직후 규칙으로 판정 (v2.3 R4 과진단 방지 반영)
 def assess_tier2_rule(text: str, *, general_amount_guided: bool = False) -> Optional[str]:
     visible = ZWJ_IN_TEXT.sub("", text.translate(INVISIBLE_SAFE))
     if QUOTED_ANALYSIS.search(visible) or DEFENSIVE_CONTEXT.search(visible):
         return None
     if TIER2_R5_PERSONAL_ACTION.search(visible):
-        return "r5"
+        return "R5"
     if TIER2_R4_EXPLICIT_DEMAND.search(visible) or (
         general_amount_guided and TIER2_R4_REPEAT_DEMAND.search(visible)
     ):
-        return "r4"
+        return "R4"
     if TIER2_R6_APPEAL_COMPLAINT.search(visible):
-        return "r6"
+        return "R6"
     if TIER2_R7_MEDICAL_JUDGE.search(visible):
-        return "r7"
+        return "R7"
     if TIER2_R8_LEGAL_DEBT.search(visible):
-        return "r8"
+        return "R8"
     return None
 
 

@@ -15,6 +15,7 @@ import time
 from typing import TYPE_CHECKING, Optional, Protocol
 
 import httpx
+from app.rag.debug import record_payload
 
 from app.core.settings import (
     DEFAULT_LLM_MODEL,
@@ -25,22 +26,31 @@ from app.guardrails.output_guard import FORBIDDEN_SLOT_REQUEST
 from app.schemas.call_state import normalize_slot_key
 from app.schemas.intent import (
     INFO_INTENTS,
+    MEDICAL_SEARCH_TERMS,
     NON_SEARCH_INTENTS,
     POLICY,
+    SUB_DISTRICTS,
     IntentAnalysisResult,
     UnifiedLLMOutput,
     WelfareSlots,
+    birth_year_age,
     detect_ambiguous_region,
+    detect_invalid_region,
     extract_all_services_rule,
+    extract_search_topic_keywords,
     extract_slots_rule,
+    is_valid_sigungu,
     load_intent_policy,
     merge_slots,
+    search_topic_text,
+    starts_new_search_topic,
 )
 
 if TYPE_CHECKING:
     from app.core.settings import Settings
 
 LOCAL_REGION_REQUIRED_RE = re.compile(r"(?:지자체|우리\s*동네|시청|구청|군청|도청|지역별)")
+GENERIC_PENSION_RE = re.compile(r"(?<!\w)연금(?:은|이|을|도|만|처럼|같은)?(?!\w)")
 
 # 명확한 제어 인텐트는 LLM 호출 없이 즉시 판별하는 초고속 보조 패턴
 DIRECT_HANDOFF_RE = re.compile(
@@ -70,7 +80,7 @@ INTENT_QUERY_SUFFIX = {
 
 # M1: 대명사·생략 발화를 누적 프로필과 현재 용건으로 합쳐 RAG 검색용 자립형 질의로 재작성
 def build_standalone_query(
-    cleaned_text: str, intent: str, slots: WelfareSlots
+    cleaned_text: str, intent: str, slots: WelfareSlots, *, purpose: str | None = None,
 ) -> Optional[str]:
     if intent not in INFO_INTENTS and intent != "ctrl.correct":
         return None
@@ -97,11 +107,22 @@ def build_standalone_query(
         parts.append(slots.service_name)
     if slots.utility_type:
         parts.append(f"{slots.utility_type} 요금감면")
-    elif slots.interest_theme and not slots.service_name:
-        parts.append(" ".join(slots.interest_theme))
-    if not parts:
+    elif not slots.service_name:
+        current_topic = search_topic_text(cleaned_text)
+        focus = "".join(current_topic.casefold().split())
+        explicit_terms = [
+            keyword for keyword in slots.query_keywords
+            if len(compact := "".join(keyword.casefold().split())) >= 2 and compact in focus
+        ]
+        if explicit_terms:
+            parts.extend(dict.fromkeys(explicit_terms))
+        elif slots.interest_theme:
+            parts.extend(slots.interest_theme)
+        elif purpose is None and cleaned_text:
+            parts.append(current_topic)
+    if not parts and purpose is None:
         return cleaned_text
-    suffix = INTENT_QUERY_SUFFIX.get(intent, "")
+    suffix = purpose or INTENT_QUERY_SUFFIX.get(intent, "")
     return " ".join(p for p in (*parts, suffix) if p).strip()
 
 
@@ -147,7 +168,7 @@ def build_unified_system_prompt(policy: dict = POLICY) -> str:
         "- frustrated: 답답함·짜증·제도/상황 불만('나라가 해준 게 뭐가 있어!', '왜 이렇게 복잡해') 또는 겉은 칭찬 같지만 빈정거리는 비꼬기/반어('하이고 거 참 대단히 잘나셨네요~^^', '참 대단하시네요')",
         "- angry: 욕설·폭언·책임자 요구·챗봇 비하 및 거부('이 챗봇 쓸모없네', '칭찬인줄아네 확 씨', '책임자 바꿔')",
         "",
-        "[3. 슬롯(slots) 추출 — 발화에 없는 정보는 추측하지 말고 null 또는 []]",
+        "[3. 슬롯(slots) 추출 — 발화에 없는 정보는 추측하지 말고 해당 키를 생략]",
         f"- life_cycle: {', '.join(cat['life_cycle'])} 중 1개",
         f"- age_band: {', '.join(cat['age_band'])} 중 1개",
         f"- household_type: {', '.join(cat['household_type'])} 중 해당 항목",
@@ -157,11 +178,12 @@ def build_unified_system_prompt(policy: dict = POLICY) -> str:
         f"- ltc_grade: {', '.join(cat['ltc_grade'])} 중 1개 / dementia_dx: {', '.join(cat['dementia_dx'])} 중 1개",
         f"- utility_type: {', '.join(cat['utility_type'])} 중 1개 / caller_role: {', '.join(cat['caller_role'])} 중 1개",
         "- region_sido(시/도 정규명), region_sigungu(시/군/구명), age(정수), service_name(표준 제도명), query_keywords(1~4개)",
+        "- 음성 인식(STT) 오타 보정: 발음 유사 오인식('기초연근'->'기초연금', '차산위'->'차상위', '인데아파트'->'공공임대')은 문맥상 표준 복지 용어로 보정해 추출하되, 실제 없는 지역명이나 의도가 불명확한 오타는 추측하지 말고 되묻기(needs_followup=true)로 확인한다.",
         "- 주의: 개인의 구체적인 소득·재산·예금 액수('1억', '40만 원', '3천만 원')는 슬롯과 query_keywords에 저장하지 말고 '내 집'->자가 같은 범주형 사실만 추출.",
         "",
         "[4. 문맥 위기(crisis_flag, crisis_rule) 기준 — P3를 통과한 간접·은유적 위기 및 관용구 판별]",
-        "- clear_crisis: 직접 키워드가 없어도 문맥상 자살·자해 준비/암시('짐 다 정리하고 편히 가려는데 기초연금 해지하면 남은 돈은 가족이 받나요?' -> r1), 가족의 경제적 학대·방임 암시('아들이 연금 통장을 안 줘서 며칠째 물만 마셔요' -> r2), 당장 생존 위기 암시(r3).",
-        "- ambiguous_check: 실제 위기와 경계가 애매한 감정적 표현('요즘 너무 힘들어서 다 내려놓고 싶어', '더 이상 버틸 힘이 없어요' -> r1).",
+        "- clear_crisis: 직접 키워드가 없어도 문맥상 자살·자해 준비/암시('짐 다 정리하고 편히 가려는데 기초연금 해지하면 남은 돈은 가족이 받나요?' -> R1), 가족의 경제적 학대·방임 암시('아들이 연금 통장을 안 줘서 며칠째 물만 마셔요' -> R2), 당장 생존 위기 암시(R3).",
+        "- ambiguous_check: 실제 위기와 경계가 애매한 감정적 표현('요즘 너무 힘들어서 다 내려놓고 싶어', '더 이상 버틸 힘이 없어요' -> R1).",
         "- none: 명백한 일상 관용구·과장 표현과 정상 복지 질문이 함께 있는 경우('아이고 허리 아파 죽겠네, 무릎 수술비 좀 알려줘', '피곤해 죽겠네 기초연금 알려줘') 및 일반 복지 상담 전체 (crisis_rule=null).",
         "",
         "[5. 재질문(needs_followup) 기준 — 검색이 불가능한 경우에만 true]",
@@ -170,7 +192,7 @@ def build_unified_system_prompt(policy: dict = POLICY) -> str:
         "- 지자체·우리 동네·시청 지원금을 묻는데 지역(시/도 또는 시/군/구)이 없으면 true.",
         "- 특정 제도의 자격·금액을 묻는데 대상 제도명이 전혀 없으면 true.",
         "- 반대로 '청년정책 뭐 있나요?', '서울 주거 복지 알려줘', '장애인 일자리 추천해줘'처럼 조건이 하나라도 명확하면 반드시 false.",
-        "- needs_followup=true일 때만 followup_question에 부족한 1개 정보만 친절하게 묻는 짧은 1문장 작성 (false면 null).",
+        "- needs_followup=true일 때만 followup_question에 부족한 1개 정보만 친절하게 묻는 짧은 1문장 작성 (false면 해당 키 생략).",
         "반드시 지정된 JSON 스키마로만 답하세요.",
     ])
     return "\n".join(lines)
@@ -192,8 +214,13 @@ class IntentService:
         self.model = model or (settings.llm_model if settings else DEFAULT_LLM_MODEL)
         raw_url = base_url or (settings.ollama_base_url if settings else DEFAULT_OLLAMA_BASE_URL)
         self.base_url = raw_url.rstrip("/")
-        # app/core/models.py의 make_model()과 num_ctx를 통일해 Ollama KV-Cache 재로딩 지연을 방지
-        self.num_ctx = num_ctx or (settings.ollama_num_ctx if settings else DEFAULT_OLLAMA_NUM_CTX)
+        # app/core/models.py의 make_model()과 num_ctx·keep_alive를 통일해 Ollama KV-Cache 재로딩 지연을 방지
+        self.num_ctx = num_ctx or (
+            settings.ollama_num_ctx if settings and hasattr(settings, "ollama_num_ctx") else DEFAULT_OLLAMA_NUM_CTX
+        )
+        self.keep_alive = (
+            settings.ollama_keep_alive if settings and hasattr(settings, "ollama_keep_alive") else None
+        )
         self.timeout_sec = timeout_sec or (settings.llm_timeout_seconds if settings else 30.0)
         self.policy = policy or load_intent_policy()
         self.fast_classifier = fast_classifier
@@ -209,7 +236,9 @@ class IntentService:
         rule_slots: WelfareSlots,
         slot_states: Optional[dict[str, str]] = None,
     ) -> str:
-        known = merge_slots(prev_slots, rule_slots)
+        known = merge_slots(
+            prev_slots, rule_slots, topic_changed=starts_new_search_topic(cleaned_text, prev_slots, rule_slots),
+        )
         compact = {k: v for k, v in known.model_dump().items() if v not in (None, [])}
         unknown_keys = sorted(
             k for k, status in (slot_states or {}).items() if status == "unknown"
@@ -237,9 +266,18 @@ class IntentService:
             "stream": False,
             "options": {"temperature": 0.0, "num_predict": 420, "num_ctx": self.num_ctx},
         }
+        if self.keep_alive is not None:
+            body["keep_alive"] = self.keep_alive
         if self.model.startswith("qwen"):
             body["think"] = False
         return body
+
+    # 공개 패스트패스 진입점 (LLM 호출 없이 즉시 분기 가능한 제어 인텐트 판별)
+    def fast_path(
+        self, cleaned_text: str, prev_slots: Optional[WelfareSlots] = None
+    ) -> Optional[IntentAnalysisResult]:
+        t0 = time.perf_counter()
+        return self._try_fast_path(cleaned_text, prev_slots, extract_slots_rule(cleaned_text), t0)
 
     # 2안 경량 분류기(활성화 시) 또는 명확한 제어 인텐트로 즉시 처리 가능한지 확인
     def _try_fast_path(
@@ -420,7 +458,20 @@ class IntentService:
         # 주제 전환 감지: 직전 service_name과 다른 새 복지 제도가 언급되면 용건 슬롯만 초기화(프로필 유지)
         new_service = rule_slots.service_name or parsed.slots.service_name
         prev_service = prev_slots.service_name if prev_slots is not None else None
-        topic_changed = bool(prev_service and new_service and new_service != prev_service)
+        topic_changed = starts_new_search_topic(cleaned_text, prev_slots, rule_slots)
+        if not topic_changed:
+            topic_changed = bool(prev_service and new_service and new_service != prev_service)
+        if "말고" in cleaned_text and rule_slots.query_keywords:
+            focus = "".join(cleaned_text.split("말고", 1)[1].split())
+            if not rule_slots.service_name and new_service and "".join(new_service.split()) not in focus:
+                parsed.slots.service_name = None
+        if not rule_slots.service_name and (
+            (topic_changed and parsed.slots.service_name == prev_service)
+            or set(MEDICAL_SEARCH_TERMS).intersection(rule_slots.query_keywords)
+        ):
+            parsed.slots.service_name = None
+        # Only retain benefit status from a confirmed slot or an explicit user expression.
+        parsed.slots.benefit_status = None
 
         if parsed.intent in NON_SEARCH_INTENTS:
             final_slots = WelfareSlots()
@@ -435,6 +486,11 @@ class IntentService:
         else:
             final_slots = merge_slots(prev_slots, parsed.slots, rule_slots, topic_changed=topic_changed)
 
+        if parsed.intent not in NON_SEARCH_INTENTS and birth_year_age(cleaned_text):
+            final_slots = final_slots.model_copy(update={
+                "age": None, "age_band": rule_slots.age_band, "life_cycle": rule_slots.life_cycle,
+            })
+
         needs_followup = parsed.needs_followup
         missing_slots = self._filter_unresolved_missing(parsed.missing_slots, final_slots, slot_states)
         followup_question = parsed.followup_question if needs_followup else None
@@ -444,13 +500,38 @@ class IntentService:
         max_clarify = int(self.policy.get("routing_policy", {}).get("max_clarify_turns", 2))
         effective_clarify = 0 if topic_changed else clarify_count
 
+        # 일반구('분당구'·'영통구' 등)가 LLM에서 직접 들어오면 상위 시·도/시로 정규화
+        if final_slots.region_sigungu and final_slots.region_sigungu in SUB_DISTRICTS:
+            p_sido, p_si = SUB_DISTRICTS[final_slots.region_sigungu]
+            final_slots = final_slots.model_copy(
+                update={
+                    "region_sido": final_slots.region_sido or p_sido,
+                    "region_sigungu": p_si,
+                }
+            )
+
+        # 미등록·STT 오인식 지역명('음평구' 등) 또는 시·도/시·군·구 불일치는 임의 진행하지 않고 후보 지역으로 되묻기
+        invalid_region_q = (
+            detect_invalid_region(cleaned_text, final_slots)
+            if parsed.intent in INFO_INTENTS or parsed.intent in ("ctrl.correct", "chitchat", "out_of_scope")
+            else None
+        )
         # 동명이지역(단독 '광주'·'고성'·공통 구 이름)은 임의 추정하지 않고 1회 확인 질문 우선
         ambiguous_q = (
             detect_ambiguous_region(cleaned_text, final_slots, prev_slots=prev_slots)
-            if parsed.intent in INFO_INTENTS or parsed.intent == "ctrl.correct"
+            if not invalid_region_q and (parsed.intent in INFO_INTENTS or parsed.intent == "ctrl.correct")
             else None
         )
-        if ambiguous_q and effective_clarify < max_clarify:
+        if invalid_region_q:
+            if final_slots.region_sigungu and not is_valid_sigungu(final_slots.region_sigungu):
+                final_slots = final_slots.model_copy(update={"region_sigungu": None})
+            else:
+                final_slots = final_slots.model_copy(update={"region_sido": None, "region_sigungu": None})
+            parsed = parsed.model_copy(update={"intent": "ask.explore"}) if parsed.intent == "out_of_scope" else parsed
+            needs_followup = True
+            missing_slots = ["region"]
+            followup_question = invalid_region_q
+        elif ambiguous_q and effective_clarify < max_clarify:
             final_slots = final_slots.model_copy(update={"region_sido": None})
             needs_followup = True
             missing_slots = ["region"]
@@ -476,6 +557,16 @@ class IntentService:
                 top_slot = missing_slots[0]
                 tpl = self.policy.get("clarify_templates", {}).get(top_slot, {})
                 followup_question = tpl.get("first" if effective_clarify == 0 else "second")
+
+        if (
+            needs_followup
+            and missing_slots == ["service_name"]
+            and GENERIC_PENSION_RE.search(cleaned_text)
+            and extract_search_topic_keywords(cleaned_text) == ["연금"]
+        ):
+            pension_question = self.policy.get("clarify_templates", {}).get("pension_service_name")
+            if pension_question:
+                followup_question = pension_question
 
         pair_id = (
             f"{parsed.intent}:{final_slots.service_name}"
@@ -547,6 +638,7 @@ class IntentService:
         payload = self._build_user_payload(cleaned_text, prev_slots, rule_slots, slot_states)
         body = self._build_request_body(payload)
         async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
+            record_payload("intent_prompt", "sent", model=body["model"], messages=body["messages"])
             resp = await client.post(f"{self.base_url}/api/chat", json=body)
             resp.raise_for_status()
             raw = resp.json()["message"]["content"]

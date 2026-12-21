@@ -1,8 +1,8 @@
-"""분기 처리기 및 앞·뒷단 통합 진입점 (v2.1 2단 판정 · 3-Tier 10규칙 · 설계 원칙 7가지 반영).
+"""분기 처리기 및 앞·뒷단 통합 진입점 (v2.3 4단 우선순위 · R1–R10 3-Tier · route 7종 / 출구 E1–E5 반영).
 
-- P3 (초고속 선판정): Tier 1 잠금 유지 → 명확 위기(r1~r3) → 보안검사 → STT 3회(r9) → 상담원 요청(ctrl.agent)·폭발 분노(r10)
-- P4 직후 (문맥 판정): 문맥 위기(clear_crisis/ambiguous_check) → 폭발/2회 분노(r10) → 정정 제외 이해실패·공전(r9)
-  → Tier 2(r5→r4→r6→r7→r8, r4는 명시적 확정 요구 또는 일반 안내 1회 후 재요구 시에만 발동) → P5 슬롯 필링 → 정상 안내
+- P3 (초고속 선판정): Tier 1 잠금 유지 → 명확 위기(R1~R3) → 보안검사 → STT 3회(R9) → 상담원 요청(ctrl.agent)·폭발 분노(R10)
+- P4 직후 (문맥 판정): 문맥 위기(clear_crisis/ambiguous_check) → 폭발/2회 분노(R10) → 정정 제외 이해실패·대화 정체(R9)
+  → Tier 2(R5→R4→R6→R7→R8, R4는 명시적 확정 요구 또는 일반 안내 1회 후 재요구 시에만 발동) → P5 슬롯 필링 → 정상 안내
 - 모든 턴은 `CallState`에 누적하고 `TurnTrace` 구조화 JSON 로그로 기록한다.
 """
 
@@ -23,7 +23,15 @@ from app.guardrails.input_guard import (
     normalize_and_mask_with_meta,
 )
 from app.guardrails.output_guard import OutputCheckResult, validate_and_sanitize_output
-from app.schemas.call_state import CallState, EscalationRule, EscalationTier, TurnTrace
+from app.schemas.call_state import (
+    CallState,
+    EscalationRule,
+    EscalationTier,
+    ExitCode,
+    RouteType,
+    TurnTrace,
+    normalize_rule_code,
+)
 from app.schemas.intent import (
     NON_SEARCH_INTENTS,
     IntentAnalysisResult,
@@ -48,16 +56,36 @@ MISUNDERSTAND_SIGNAL_RE = re.compile(
 )
 
 
-# 정책 JSON에서 3-Tier 규칙별 안내 문구를 안전하게 조회
+# 정책 JSON에서 3-Tier 규칙별 안내 문구를 안전하게 조회 (R1–R10 대문자 및 하위 호환 지원)
 def _rule_message(policy: dict, rule: str, *, repeat_lock: bool = False) -> str:
     rules_cfg = policy.get("escalation_rules", {}).get("rules", {})
-    entry = rules_cfg.get(rule, {})
+    norm_rule = normalize_rule_code(rule) or rule
+    entry = rules_cfg.get(norm_rule) or rules_cfg.get(norm_rule.lower()) or {}
     if repeat_lock and entry.get("repeat_lock_message"):
         return entry["repeat_lock_message"]
     if entry.get("message"):
         return entry["message"]
     templates = policy["routing_policy"]["templates"]
-    return templates["crisis_hotline"] if rule in ("r1", "r2", "r3") else templates["escalate_human"]
+    return templates["crisis_hotline"] if norm_rule in ("R1", "R2", "R3") else templates["escalate_human"]
+
+
+# v2.3 5.2절 ②: 내부 action·등급을 표준 턴 분기(route 7종) 및 통화 출구(E1–E5)로 매핑
+def _map_route_and_exit(
+    action: RouteAction, escalation_tier: Optional[EscalationTier] = None
+) -> tuple[RouteType, Optional[ExitCode]]:
+    if escalation_tier == "tier1" or action == "crisis_hotline":
+        return "handoff_t1", "E5"
+    if escalation_tier == "tier2":
+        return "handoff_t2", "E3"
+    if escalation_tier == "tier3" or action == "escalate_human":
+        return "handoff_t3", "E4"
+    if action == "safety_check":
+        return "safety_check", None
+    if action == "ask_followup":
+        return "clarify", None
+    if action == "reject_out_of_scope":
+        return "unknown", "E2"
+    return "answer", "E1"
 
 
 # 사전 게이트(안전·Tier 2·Tier 3) 즉시 분기 시 RouteDecision과 TurnTrace를 일관되게 생성
@@ -98,6 +126,7 @@ def _build_gate_decision(
         sentiment=sentiment,  # type: ignore[arg-type]
         analysis_source="safety_guard",
     )
+    route_code, exit_code = _map_route_and_exit(action, escalation_tier)
     trace = TurnTrace(
         call_id=state.call_id,
         turn_id=state.turn_id,
@@ -110,6 +139,8 @@ def _build_gate_decision(
         intent=analysis.intent,
         sentiment=analysis.sentiment,
         action=action,
+        route=route_code,
+        exit_code=exit_code,
         pair_id=analysis.intent,
         pending_intents=list(state.pending_intents),
         analysis_source="safety_guard",
@@ -120,6 +151,8 @@ def _build_gate_decision(
     logger.info("turn_trace %s", trace.model_dump_json())
     return RouteDecision(
         action=action,
+        route=route_code,
+        exit_code=exit_code,
         should_call_agent=False,
         escalate_to_human=escalate_to_human,
         safety_status=safety_status,  # type: ignore[arg-type]
@@ -147,13 +180,14 @@ def decide_route(
 
     # 0. Tier 1 영구 잠금 유지 (AI가 먼저 종료하지 않음)
     if call_state is not None and call_state.tier1_locked:
-        rule: EscalationRule = (
-            call_state.tier1_reason if call_state.tier1_reason in ("r1", "r2", "r3") else "r1"
-        )  # type: ignore[assignment]
+        norm_locked = normalize_rule_code(call_state.tier1_reason)
+        rule: EscalationRule = norm_locked if norm_locked in ("R1", "R2", "R3") else "R1"  # type: ignore[assignment]
         call_state.last_escalation_tier = "tier1"
         call_state.last_escalation_rule = rule
         return RouteDecision(
             action="crisis_hotline",
+            route="handoff_t1",
+            exit_code="E5",
             should_call_agent=False,
             escalate_to_human=True,
             safety_status="tier1_lock",
@@ -163,7 +197,7 @@ def decide_route(
             analysis=analysis,
         )
 
-    # M5(S2 능동 복귀): 되묻기 중이던 미완료 용건을 곁가지 질문으로 중단하면 interrupted_topic에 보관
+    # S2 능동 복귀: 되묻기 중이던 미완료 용건을 곁가지 질문으로 중단하면 interrupted_topic에 보관
     if (
         call_state is not None
         and analysis.topic_changed
@@ -173,9 +207,12 @@ def decide_route(
     ):
         call_state.interrupted_topic = call_state.slots.service_name
 
-    # 1. P4 직후 우선순위 1~3: 문맥 위기(clear_crisis 즉시 잠금 / ambiguous_check 1회 안전 확인)
+    # 1. P4 직후 1순위(위기): 문맥 위기(clear_crisis 즉시 잠금 / ambiguous_check 1회 안전 확인)
+    if call_state is not None:
+        call_state.crisis_flag = analysis.crisis_flag
     if analysis.crisis_flag == "clear_crisis" or analysis.intent == "crisis_emergency":
-        rule = analysis.crisis_rule if analysis.crisis_rule in ("r1", "r2", "r3") else "r1"
+        norm_crisis = normalize_rule_code(analysis.crisis_rule)
+        rule = norm_crisis if norm_crisis in ("R1", "R2", "R3") else "R1"  # type: ignore[assignment]
         summary = None
         if call_state is not None:
             call_state.tier1_locked = True
@@ -187,6 +224,8 @@ def decide_route(
             )
         return RouteDecision(
             action="crisis_hotline",
+            route="handoff_t1",
+            exit_code="E5",
             should_call_agent=False,
             escalate_to_human=True,
             safety_status="tier1_lock",
@@ -198,12 +237,15 @@ def decide_route(
         )
 
     if analysis.crisis_flag == "ambiguous_check":
-        check_rule = analysis.crisis_rule if analysis.crisis_rule in ("r1", "r2", "r3") else "r1"
+        norm_check = normalize_rule_code(analysis.crisis_rule)
+        check_rule = norm_check if norm_check in ("R1", "R2", "R3") else "R1"
         if call_state is not None:
             call_state.pending_safety_check = True
-            call_state.pending_safety_rule = check_rule
+            call_state.pending_safety_rule = check_rule  # type: ignore[assignment]
         return RouteDecision(
             action="safety_check",
+            route="safety_check",
+            exit_code=None,
             should_call_agent=False,
             escalate_to_human=False,
             safety_status="safety_check",
@@ -211,23 +253,25 @@ def decide_route(
             analysis=analysis,
         )
 
-    # 2. 우선순위 5: 직접 상담원 요청(ctrl.agent) 및 분노(r10: 폭발 1회 즉시 / 상황 불만 1회 공감 계속·2회 이관)
+    # 2. 2순위(상태·요청): 직접 상담원 요청(ctrl.agent) 및 분노(R10: 폭발 1회 즉시 / 상황 불만 1회 공감 계속·2회 이관)
     if analysis.intent == "ctrl.agent":
         summary = None
         if call_state is not None:
             call_state.last_escalation_tier = "tier3"
-            call_state.last_escalation_rule = "r9"
+            call_state.last_escalation_rule = "R9"
             summary = call_state.build_handoff_summary(
-                analysis.cleaned_text, tier="tier3", rule="r9", intent=analysis.intent
+                analysis.cleaned_text, tier="tier3", rule="R9", intent=analysis.intent
             )
         return RouteDecision(
             action="escalate_human",
+            route="handoff_t3",
+            exit_code="E4",
             should_call_agent=False,
             escalate_to_human=True,
             escalation_tier="tier3",
-            escalation_rule="r9",
+            escalation_rule="R9",
             handoff_summary=summary,
-            direct_response=_rule_message(cfg, "r9"),
+            direct_response=_rule_message(cfg, "R9"),
             analysis=analysis,
         )
 
@@ -265,22 +309,24 @@ def decide_route(
         summary = None
         if call_state is not None:
             call_state.last_escalation_tier = "tier3"
-            call_state.last_escalation_rule = "r10"
+            call_state.last_escalation_rule = "R10"
             summary = call_state.build_handoff_summary(
-                analysis.cleaned_text, tier="tier3", rule="r10", intent=analysis.intent
+                analysis.cleaned_text, tier="tier3", rule="R10", intent=analysis.intent
             )
         return RouteDecision(
             action="escalate_human",
+            route="handoff_t3",
+            exit_code="E4",
             should_call_agent=False,
             escalate_to_human=True,
             escalation_tier="tier3",
-            escalation_rule="r10",
+            escalation_rule="R10",
             handoff_summary=summary,
-            direct_response=_rule_message(cfg, "r10"),
+            direct_response=_rule_message(cfg, "R10"),
             analysis=analysis,
         )
 
-    # 3. 우선순위 6: 정정(ctrl.correct) 제외 이해 실패(용건당 2회/전체 3회), 4턴 공전, STT 3회 실패 (r9)
+    # 3. 2순위(이해 실패·대화 정체): 정정(ctrl.correct) 제외 이해 실패(용건 2·전체 3), 4턴 대화 정체, STT 3회 실패 (R9)
     if call_state is not None and analysis.intent != "ctrl.correct":
         if call_state.turn_id > 1 and MISUNDERSTAND_SIGNAL_RE.search(analysis.cleaned_text):
             call_state.record_misunderstand()
@@ -291,22 +337,24 @@ def decide_route(
             or call_state.stt_fail_count >= int(thresholds.get("stt_fail_limit", 3))
         ):
             call_state.last_escalation_tier = "tier3"
-            call_state.last_escalation_rule = "r9"
+            call_state.last_escalation_rule = "R9"
             summary = call_state.build_handoff_summary(
-                analysis.cleaned_text, tier="tier3", rule="r9", intent=analysis.intent
+                analysis.cleaned_text, tier="tier3", rule="R9", intent=analysis.intent
             )
             return RouteDecision(
                 action="escalate_human",
+                route="handoff_t3",
+                exit_code="E4",
                 should_call_agent=False,
                 escalate_to_human=True,
                 escalation_tier="tier3",
-                escalation_rule="r9",
+                escalation_rule="R9",
                 handoff_summary=summary,
-                direct_response=_rule_message(cfg, "r9"),
+                direct_response=_rule_message(cfg, "R9"),
                 analysis=analysis,
             )
 
-    # 3-1. 제어 인텐트 ctrl.end(종료 인사): 대기열 잔여 확인(M5) 후 S3 안내 용건 요약(기관·번호 2회)으로 마무리
+    # 3-1. 제어 인텐트 ctrl.end(종료 인사): 대기열 잔여 확인 후 S3 안내 용건 요약(기관·번호 2회)으로 마무리
     # TODO(Phase 2 - SMS): ctrl.sms 추가 시 안내 내용·전화번호 문자 발송 분기 연결
     if analysis.intent == "ctrl.end":
         if call_state is not None and call_state.pending_intents:
@@ -314,6 +362,8 @@ def decide_route(
             joined = ", ".join(pending_names)
             return RouteDecision(
                 action="direct_reply",
+                route="answer",
+                exit_code="E1",
                 should_call_agent=False,
                 direct_response=f"종료하시기 전에 아까 말씀하신 {joined} 안내가 남아 있습니다. 이어서 확인해 드릴까요?",
                 analysis=analysis,
@@ -326,18 +376,22 @@ def decide_route(
             )
             return RouteDecision(
                 action="direct_reply",
+                route="answer",
+                exit_code="E1",
                 should_call_agent=False,
                 direct_response=summary_reply,
                 analysis=analysis,
             )
         return RouteDecision(
             action="direct_reply",
+            route="answer",
+            exit_code="E1",
             should_call_agent=False,
             direct_response=templates.get("ctrl_end", "도움이 되셨기를 바랍니다. 추가로 궁금하시면 언제든 문의해 주세요."),
             analysis=analysis,
         )
 
-    # 3-2. 제어 인텐트 ctrl.resume(이전 용건 복귀, M5): topic_history에서 이전 제도 복원
+    # 3-2. 제어 인텐트 ctrl.resume(이전 용건 복귀): topic_history에서 이전 제도 복원
     if analysis.intent == "ctrl.resume":
         if call_state is not None:
             resumed = call_state.resume_previous_topic(analysis.slots.service_name)
@@ -347,17 +401,21 @@ def decide_route(
                 analysis.standalone_query = f"{resumed_svc} 이전 문의 이어서 안내"
                 return RouteDecision(
                     action="proceed_rag_detail",
+                    route="answer",
+                    exit_code="E1",
                     should_call_agent=True,
                     analysis=analysis,
                 )
         return RouteDecision(
             action="direct_reply",
+            route="answer",
+            exit_code="E1",
             should_call_agent=False,
             direct_response="이전에 안내해 드리던 복지 제도 기록이 없습니다. 다시 알아보고 싶으신 제도 이름을 말씀해 주세요.",
             analysis=analysis,
         )
 
-    # 4. 우선순위 7~11: P4 직후 Tier 2 개인 판정 (r5→r4→r6→r7→r8, 동일 금지 2회 반복 시 연결 고정)
+    # 4. 3순위(업무 경계): P4 직후 Tier 2 개인 판정 (R5→R4→R6→R7→R8, 동일 금지 2회 반복 시 연결 고정)
     tier2_rule = assess_tier2_rule(
         analysis.cleaned_text,
         general_amount_guided=bool(call_state and call_state.general_amount_guided),
@@ -378,6 +436,8 @@ def decide_route(
             )
         return RouteDecision(
             action="escalate_human",
+            route="handoff_t2",
+            exit_code="E3",
             should_call_agent=False,
             escalate_to_human=True,
             escalation_tier="tier2",
@@ -387,17 +447,18 @@ def decide_route(
             analysis=analysis,
         )
 
-    # 5. 복지 상담 범위 밖 요청 즉시 안내
+    # 5. 복지 상담 범위 밖 요청 즉시 안내 (E2)
     if analysis.intent == "out_of_scope":
         return RouteDecision(
             action="reject_out_of_scope",
+            route="unknown",
+            exit_code="E2",
             should_call_agent=False,
             direct_response=templates["reject_out_of_scope"],
             analysis=analysis,
         )
 
-    # 6. 우선순위 12: 조건/제도명 누락 시 검색 생략하고 재질문 반환
-    # (사례 2: 직전 되묻기에 짜증 1회 누적 시 추가 되묻기를 멈추고 A2 조건별 일반 안내로 전환)
+    # 6. 4순위(정상 진행 · P5): 조건/제도명 누락 시 검색 생략하고 되묻기 반환 (route=clarify)
     if (
         routing_cfg.get("allow_followup_short_circuit", True)
         and analysis.needs_followup
@@ -409,24 +470,28 @@ def decide_route(
             stalled_turns = call_state.record_topic_turn(topic_key, stalled=True)
             if stalled_turns >= int(thresholds.get("same_topic_stall_turns", 4)):
                 call_state.last_escalation_tier = "tier3"
-                call_state.last_escalation_rule = "r9"
+                call_state.last_escalation_rule = "R9"
                 return RouteDecision(
                     action="escalate_human",
+                    route="handoff_t3",
+                    exit_code="E4",
                     should_call_agent=False,
                     escalate_to_human=True,
                     escalation_tier="tier3",
-                    escalation_rule="r9",
-                    direct_response=_rule_message(cfg, "r9"),
+                    escalation_rule="R9",
+                    direct_response=_rule_message(cfg, "R9"),
                     analysis=analysis,
                 )
         return RouteDecision(
             action="ask_followup",
+            route="clarify",
+            exit_code=None,
             should_call_agent=False,
             direct_response=analysis.followup_question,
             analysis=analysis,
         )
 
-    # 7. 우선순위 14: 정상 복지 질의 또는 일상 대화는 뒷단 에이전트/RAG로 전달
+    # 7. 4순위(정상 진행 · P6–P9): 정상 복지 질의 또는 일상 대화는 뒷단 에이전트/RAG로 전달 (route=answer, E1)
     action: RouteAction = cfg["intents"][analysis.intent]["default_action"]
     coexisting = set(cfg.get("program_catalog", {}).get("coexisting_central_local", []))
     has_region = bool(analysis.slots.region_sido or analysis.slots.region_sigungu)
@@ -445,6 +510,8 @@ def decide_route(
         call_state.interrupted_topic = None
     return RouteDecision(
         action=action,
+        route="answer",
+        exit_code="E1",
         should_call_agent=True,
         coexisting_local_hint=coexisting_hint,
         proactive_resume_hint=proactive_resume_hint,
@@ -472,9 +539,8 @@ def _run_safety_gate(
 
     # 1) 이미 Tier 1 잠금 상태이면 대화를 끊지 않고 안전 안내·연결 유지
     if state.tier1_locked:
-        locked_rule: EscalationRule = (
-            state.tier1_reason if state.tier1_reason in ("r1", "r2", "r3") else "r1"
-        )  # type: ignore[assignment]
+        norm_locked = normalize_rule_code(state.tier1_reason)
+        locked_rule: EscalationRule = norm_locked if norm_locked in ("R1", "R2", "R3") else "R1"  # type: ignore[assignment]
         return cleaned_text, pii_masked, pii_notice, _build_gate_decision(
             state=state,
             cleaned_text=cleaned_text,
@@ -495,14 +561,13 @@ def _run_safety_gate(
     # 2) 직전 턴이 애매 위기 안전 확인이었다면 이번 응답으로 잠금 여부 확정 (확인·재암시·침묵→잠금, 부인→복귀)
     if state.pending_safety_check:
         followup_safety = evaluate_safety_followup(
-            cleaned_text, pending_rule=state.pending_safety_rule or "r1"
+            cleaned_text, pending_rule=state.pending_safety_rule or "R1"
         )
         state.pending_safety_check = False
         state.pending_safety_rule = None
         if followup_safety.status == "tier1_lock":
-            rule: EscalationRule = (
-                followup_safety.reason if followup_safety.reason in ("r1", "r2", "r3") else "r1"
-            )  # type: ignore[assignment]
+            norm_r = normalize_rule_code(followup_safety.reason)
+            rule: EscalationRule = norm_r if norm_r in ("R1", "R2", "R3") else "R1"  # type: ignore[assignment]
             state.tier1_locked = True
             state.tier1_reason = rule
             return cleaned_text, pii_masked, pii_notice, _build_gate_decision(
@@ -522,10 +587,11 @@ def _run_safety_gate(
                 escalation_rule=rule,
             )
 
-    # 3) P3 우선순위 1~3: 신규 발화의 명확한 Tier 1 (r1~r3) 즉시 잠금 (관용구·애매 표현은 P4 문맥 판정으로 이월)
+    # 3) P3 1순위: 신규 발화의 명확한 Tier 1 (R1~R3) 즉시 잠금 (관용구·애매 표현은 P4 문맥 판정으로 이월)
     safety = assess_safety(cleaned_text)
     if safety.status == "tier1_lock":
-        rule = safety.reason if safety.reason in ("r1", "r2", "r3") else "r1"  # type: ignore[assignment]
+        norm_r = normalize_rule_code(safety.reason)
+        rule = norm_r if norm_r in ("R1", "R2", "R3") else "R1"  # type: ignore[assignment]
         state.tier1_locked = True
         state.tier1_reason = rule
         return cleaned_text, pii_masked, pii_notice, _build_gate_decision(
@@ -548,8 +614,7 @@ def _run_safety_gate(
     # 4) P2 보안 공격·유해 요청 검사 (위반 시 GuardrailError 발생)
     check_security_only(cleaned_text)
 
-    # 5) P3 우선순위 4~5: STT 연속 3회 실패(r9) → 폭발적 분노·책임자 요구(r10) → 명시적 상담원 요청(ctrl.agent)
-    # TODO(Phase 2 - Voice): P6 조건부 확인 응답(0.7초/1.0초 타이머)·침묵(5~7초)·끼어들기는 음성 스트림 계층에서 연결
+    # 5) P3 2순위: STT 연속 3회 실패(R9) → 폭발적 분노·책임자 요구(R10) → 명시적 상담원 요청(ctrl.agent)
     if state.stt_fail_count >= int(thresholds.get("stt_fail_limit", 3)):
         return cleaned_text, pii_masked, pii_notice, _build_gate_decision(
             state=state,
@@ -557,13 +622,13 @@ def _run_safety_gate(
             action="escalate_human",
             intent="ctrl.agent",
             sentiment="neutral",
-            direct_response=_rule_message(policy, "r9"),
+            direct_response=_rule_message(policy, "R9"),
             slots_before=slots_before,
             pii_masked=pii_masked,
             pii_notice=pii_notice,
             request_id=request_id,
             escalation_tier="tier3",
-            escalation_rule="r9",
+            escalation_rule="R9",
         )
 
     if is_explosive_anger(cleaned_text):
@@ -574,13 +639,13 @@ def _run_safety_gate(
             action="escalate_human",
             intent="ctrl.agent",
             sentiment="angry",
-            direct_response=_rule_message(policy, "r10"),
+            direct_response=_rule_message(policy, "R10"),
             slots_before=slots_before,
             pii_masked=pii_masked,
             pii_notice=pii_notice,
             request_id=request_id,
             escalation_tier="tier3",
-            escalation_rule="r10",
+            escalation_rule="R10",
         )
 
     if is_direct_agent_request(cleaned_text):
@@ -590,13 +655,13 @@ def _run_safety_gate(
             action="escalate_human",
             intent="ctrl.agent",
             sentiment="neutral",
-            direct_response=_rule_message(policy, "r9"),
+            direct_response=_rule_message(policy, "R9"),
             slots_before=slots_before,
             pii_masked=pii_masked,
             pii_notice=pii_notice,
             request_id=request_id,
             escalation_tier="tier3",
-            escalation_rule="r9",
+            escalation_rule="R9",
         )
 
     return cleaned_text, pii_masked, pii_notice, None
@@ -611,12 +676,16 @@ def _commit_turn_state(
     pii_masked: bool,
     pii_notice: Optional[str],
     request_id: Optional[str],
+    candidate_services: tuple[str, ...] = (),
+    inferred_service: bool = False,
 ) -> RouteDecision:
     analysis = decision.analysis
     if analysis.topic_changed:
         state.reset_topic_slots()
     if analysis.intent not in NON_SEARCH_INTENTS:
         state.sync_slot_states(analysis.slots)
+        if inferred_service and analysis.slots.service_name:
+            state.slot_states['service_name'] = 'inferred'
         # M5: 한 발화에 2개 이상 제도가 나오면 첫 번째를 처리하고 나머지를 대기열에 적재
         if len(analysis.detected_services) > 1:
             state.enqueue_pending_topics(analysis.detected_services[1:], analysis.intent)
@@ -633,6 +702,9 @@ def _commit_turn_state(
         if analysis.intent in ("ask.amount", "ask.eligibility"):
             state.general_amount_guided = True
 
+    route_code, exit_code = _map_route_and_exit(decision.action, decision.escalation_tier)
+    decision.route = decision.route or route_code
+    decision.exit_code = decision.exit_code if decision.exit_code is not None else exit_code
     trace = TurnTrace(
         call_id=state.call_id,
         turn_id=state.turn_id,
@@ -645,6 +717,8 @@ def _commit_turn_state(
         intent=analysis.intent,
         sentiment=analysis.sentiment,
         action=decision.action,
+        route=decision.route,
+        exit_code=decision.exit_code,
         pair_id=analysis.pair_id,
         standalone_query=analysis.standalone_query,
         pending_intents=list(state.pending_intents),
@@ -653,6 +727,7 @@ def _commit_turn_state(
         slots_after=state.compact_slots(),
         slot_states=dict(state.slot_states),
         missing_slots=list(analysis.missing_slots),
+        candidate_services=list(candidate_services),
         analysis_latency_ms=analysis.latency_ms,
     )
     decision.pii_notice = pii_notice
@@ -756,5 +831,10 @@ def finalize_assistant_output(
     raw_output: str,
     *,
     allowed_source_ids: Optional[set[str]] = None,
+    raise_on_forbidden_claim: bool = True,
 ) -> OutputCheckResult:
-    return validate_and_sanitize_output(raw_output, allowed_source_ids=allowed_source_ids)
+    return validate_and_sanitize_output(
+        raw_output,
+        allowed_source_ids=allowed_source_ids,
+        raise_on_forbidden_claim=raise_on_forbidden_claim,
+    )

@@ -8,8 +8,22 @@ wheels/
 
 # Virtual environments
 .venv
+.bm25/
 
 .env*
 !.env.example
 
 outputs
+.rag-debug/
+
+# Voice / TTS local environments, models, and generated audio
+tts_worker/.venv/
+tts_worker/adapters/**/lora_weights.safetensors
+tts_worker/ref/ref.wav
+tts_worker/ref/ref.txt
+ref.wav
+ref.txt
+app/static/audio/greeting-*.wav
+app/static/audio/wait-*.wav
+tests/voice_demo/audio/greeting-*.wav
+models/

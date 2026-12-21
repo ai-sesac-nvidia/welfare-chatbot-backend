@@ -8,14 +8,19 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 import re
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 POLICY_PATH = Path(__file__).resolve().parent.parent / "policies" / "intent_policy.json"
+REGIONS_PATH = Path(__file__).resolve().parent.parent / "policies" / "regions.json"
+LEXICON_PATH = Path(__file__).resolve().parent.parent / "policies" / "slot_lexicon.json"
 
 
 # 의도·슬롯·분기 정책 JSON 로드
@@ -23,7 +28,30 @@ def load_intent_policy(path: Path = POLICY_PATH) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+# 대한민국 공식 17개 시·도별 시·군·구·별칭·불용어 사전 JSON 로드
+def load_korean_regions(path: Path = REGIONS_PATH) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+# 복지제도 별칭·한글 수사·슬롯 키워드 사전 JSON 로드
+def load_slot_lexicon(path: Path = LEXICON_PATH) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 POLICY = load_intent_policy()
+KOREAN_REGIONS = load_korean_regions()
+SLOT_LEXICON = load_slot_lexicon()
+SIDO_TO_SIGUNGU: dict[str, tuple[str, ...]] = {
+    sido: tuple(items) for sido, items in KOREAN_REGIONS["sido_to_sigungu"].items()
+}
+SUB_DISTRICTS: dict[str, tuple[str, str]] = {
+    gu: (pair[0], pair[1]) for gu, pair in KOREAN_REGIONS["sub_districts"].items()
+}
+SIGUNGU_TO_SIDOS: dict[str, list[str]] = {}
+for _sido_name, _sgg_list in SIDO_TO_SIGUNGU.items():
+    for _sgg_name in _sgg_list:
+        SIGUNGU_TO_SIDOS.setdefault(_sgg_name, []).append(_sido_name)
+VALID_SIGUNGU_SET: frozenset[str] = frozenset(SIGUNGU_TO_SIDOS.keys()) | frozenset(SUB_DISTRICTS.keys())
 VALID_LIFE_CYCLES = tuple(POLICY["slot_catalog"]["life_cycle"])
 VALID_AGE_BANDS = tuple(POLICY["slot_catalog"]["age_band"])
 VALID_HOUSEHOLD_TYPES = tuple(POLICY["slot_catalog"]["household_type"])
@@ -57,7 +85,18 @@ NON_SEARCH_INTENTS = frozenset({"ctrl.agent", "ctrl.repeat", "ctrl.resume", "ctr
 
 SentimentType = Literal["positive", "neutral", "frustrated", "angry"]
 CrisisFlagType = Literal["none", "ambiguous_check", "clear_crisis"]
-CrisisRuleType = Literal["r1", "r2", "r3"]
+CrisisRuleType = Literal["R1", "R2", "R3"]
+EscalationRuleType = Literal["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10"]
+RouteType = Literal[
+    "handoff_t1",
+    "handoff_t2",
+    "handoff_t3",
+    "safety_check",
+    "clarify",
+    "answer",
+    "unknown",
+]
+ExitCodeType = Literal["E1", "E2", "E3", "E4", "E5"]
 RouteAction = Literal[
     "proceed_rag_list",
     "proceed_rag_detail",
@@ -132,16 +171,24 @@ class UnifiedLLMOutput(BaseModel):
     missing_slots: list[str] = Field(default_factory=list, description="부족한 슬롯명 목록")
     followup_question: Optional[str] = Field(default=None, description="추가 질문이 필요할 때 건넬 짧은 1문장")
 
+    @field_validator("crisis_rule", mode="before")
+    @classmethod
+    def _upper_crisis_rule(cls, value: Optional[str]) -> Optional[str]:
+        if isinstance(value, str):
+            upper = value.strip().upper()
+            return upper if upper in ("R1", "R2", "R3") else None
+        return value
+
     @model_validator(mode="after")
     def normalize_and_validate(self) -> "UnifiedLLMOutput":
-        # P4 문맥 위기 필드 일관성 정규화 (v2.1 5.3절)
+        # P4 문맥 위기 필드 일관성 정규화 (v2.3 5.3절)
         if self.intent == "crisis_emergency" and self.crisis_flag == "none":
             self.crisis_flag = "clear_crisis"
-            self.crisis_rule = self.crisis_rule or "r1"
+            self.crisis_rule = self.crisis_rule or "R1"
         if self.crisis_flag == "none":
             self.crisis_rule = None
         else:
-            self.crisis_rule = self.crisis_rule or "r1"
+            self.crisis_rule = self.crisis_rule or "R1"
             self.needs_followup = False
             self.missing_slots = []
             self.followup_question = None
@@ -208,19 +255,27 @@ class IntentAnalysisResult(BaseModel):
     analysis_source: Literal["rule_fast", "safety_guard", "qwen_unified", "fast_classifier"] = "qwen_unified"
     latency_ms: float = 0.0
 
+    @field_validator("crisis_rule", mode="before")
+    @classmethod
+    def _upper_crisis_rule(cls, value: Optional[str]) -> Optional[str]:
+        if isinstance(value, str):
+            upper = value.strip().upper()
+            return upper if upper in ("R1", "R2", "R3") else None
+        return value
+
 
 # 상담 파이프라인 분기 처리기(app/services/pipeline_router.py)가 반환하는 다음 행동 결정
 class RouteDecision(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     action: RouteAction
+    route: Optional[RouteType] = None
+    exit_code: Optional[ExitCodeType] = None
     should_call_agent: bool
     escalate_to_human: bool = False
     safety_status: Literal["safe", "safety_check", "tier1_lock"] = "safe"
     escalation_tier: Optional[Literal["tier1", "tier2", "tier3"]] = None
-    escalation_rule: Optional[
-        Literal["r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10"]
-    ] = None
+    escalation_rule: Optional[EscalationRuleType] = None
     pii_notice: Optional[str] = None
     coexisting_local_hint: Optional[str] = None
     proactive_resume_hint: Optional[str] = None
@@ -230,122 +285,120 @@ class RouteDecision(BaseModel):
     analysis: IntentAnalysisResult
     turn_trace: Optional[dict] = None
 
+    @field_validator("escalation_rule", mode="before")
+    @classmethod
+    def _upper_escalation_rule(cls, value: Optional[str]) -> Optional[str]:
+        if isinstance(value, str):
+            upper = value.strip().upper()
+            return upper if upper in ("R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10") else None
+        return value
 
-# 결정적 규칙 기반 슬롯 선추출용 정규화 사전 및 정규식
-SIDO_MAP = {
-    "서울": "서울특별시", "서울시": "서울특별시", "서울특별시": "서울특별시",
-    "부산": "부산광역시", "부산시": "부산광역시", "부산광역시": "부산광역시",
-    "대구": "대구광역시", "대구시": "대구광역시", "대구광역시": "대구광역시",
-    "인천": "인천광역시", "인천시": "인천광역시", "인천광역시": "인천광역시",
-    "광주": "광주광역시", "광주시": "광주광역시", "광주광역시": "광주광역시",
-    "대전": "대전광역시", "대전시": "대전광역시", "대전광역시": "대전광역시",
-    "울산": "울산광역시", "울산시": "울산광역시", "울산광역시": "울산광역시",
-    "세종": "세종특별자치시", "세종시": "세종특별자치시", "세종특별자치시": "세종특별자치시",
-    "경기": "경기도", "경기도": "경기도",
-    "강원": "강원특별자치도", "강원도": "강원특별자치도", "강원특별자치도": "강원특별자치도",
-    "충북": "충청북도", "충청북도": "충청북도",
-    "충남": "충청남도", "충청남도": "충청남도",
-    "전북": "전북특별자치도", "전라북도": "전북특별자치도", "전북특별자치도": "전북특별자치도",
-    "전남": "전라남도", "전라남도": "전라남도",
-    "경북": "경상북도", "경상북도": "경상북도",
-    "경남": "경상남도", "경상남도": "경상남도",
-    "제주": "제주특별자치도", "제주도": "제주특별자치도", "제주특별자치도": "제주특별자치도",
+
+# 정책 JSON(regions.json, slot_lexicon.json)에서 동적으로 구성하는 정규화 사전 및 정규식
+SIDO_MAP: dict[str, str] = dict(KOREAN_REGIONS["sido_map"])
+REGION_ALIASES: dict[str, tuple[str, str]] = {
+    alias: (pair[0], pair[1]) for alias, pair in KOREAN_REGIONS["region_aliases"].items()
 }
+SIGUNGU_STOPWORDS: frozenset[str] = frozenset(KOREAN_REGIONS["sigungu_stopwords"])
+AMBIGUOUS_GU_NAMES: frozenset[str] = frozenset(KOREAN_REGIONS["ambiguous_gu_names"])
 
-# 자주 쓰이는 구·동/지역 별칭 → 표준 시/도·시/군/구 매핑
-REGION_ALIASES = {
-    "분당": ("경기도", "성남시"),
-    "일산": ("경기도", "고양시"),
-    "판교": ("경기도", "성남시"),
-    "동탄": ("경기도", "화성시"),
-    "송도": ("인천광역시", "연수구"),
-}
-
+_SIDO_PATTERN = "|".join(re.escape(k) for k in sorted(SIDO_MAP.keys(), key=len, reverse=True))
 SIDO_RE = re.compile(
-    r"(서울특별시|서울시|서울|부산광역시|부산시|부산|대구광역시|대구시|대구|"
-    r"인천광역시|인천시|인천|광주광역시|광주시|광주|대전광역시|대전시|대전|"
-    r"울산광역시|울산시|울산|세종특별자치시|세종시|세종|경기도|경기|"
-    r"강원특별자치도|강원도|강원|충청북도|충북|충청남도|충남|"
-    r"전북특별자치도|전라북도|전북|전라남도|전남|경상북도|경북|경상남도|경남|"
-    r"제주특별자치도|제주도|제주)(?=\s|$|[.,!?]|[가-힣]*[시군구]|에|의|로|이요|이에요|예요|입니다|살|거주)"
+    rf"({_SIDO_PATTERN})(?=\s|$|[.,!?]|[가-힣]*[시군구]|에|의|로|이요|이에요|예요|입니다|살|거주)"
 )
 
+_CITY_STEMS = sorted(
+    {
+        sgg[:-1]
+        for sgg_list in SIDO_TO_SIGUNGU.values()
+        for sgg in sgg_list
+        if sgg.endswith("시") and sgg not in ("광주시", "제주시") and len(sgg) >= 3
+    },
+    key=len,
+    reverse=True,
+)
+_CITY_STEM_PATTERN = "|".join(re.escape(s) for s in _CITY_STEMS)
 SIGUNGU_RE = re.compile(
-    r"(?<![가-힣])((?:중|동|서|남|북)구|[가-힣]{2,4}(?:구|군)|"
-    r"(?:수원|용인|성남|고양|화성|부천|남양주|안산|평택|안양|시흥|파주|김포|의정부|광명|하남|군포|오산|이천|안성|구리|포천|의왕|양주|여주|과천|"
-    r"창원|김해|진주|양산|거제|통영|사천|밀양|포항|구미|경산|경주|안동|김천|영주|상주|영천|"
-    r"청주|충주|제천|천안|아산|서산|당진|공주|논산|보령|전주|익산|군산|정읍|남원|김제|"
-    r"순천|여수|목포|광양|나주|춘천|원주|강릉|동해|속초|삼척|태백|서귀포)시?)"
+    rf"(?<![가-힣])((?:중|동|서|남|북)구|[가-힣]{{2,4}}(?:구|군)|(?:{_CITY_STEM_PATTERN})시?)"
 )
-SIGUNGU_STOPWORDS = {"가구", "인가구", "연구", "요구", "청구", "친구", "식구", "인구", "창구", "입구", "출구"}
+INVALID_REGION_TOKEN_RE = re.compile(r"(?<![가-힣])([가-힣]{2,4}(?:구|군|시))(?![가-힣])")
 AGE_RE = re.compile(r"(?:만\s*)?(\d{1,3})\s*(?:세|살)")
+BIRTH_YEAR_RE = re.compile(r"(?<!\d)(\d{4})\s*년\s*(?:생|출생)")
+AGE_REFERENCE_YEAR_RE = re.compile(r"(?<!\d)(\d{4})\s*년\s*(?:도\s*)?기준(?:으로)?")
+AGE_ONLY_QUESTION_RE = re.compile(
+    r"[\s,]*(?:인데|이면|이라면|의)?\s*(?:는|은)?\s*(?:올해\s*)?(?:만\s*)?"
+    r"(?:몇\s*(?:세|살)|나이(?:가|는)?\s*어떻게)"
+    r"(?:\s*(?:이야|인가요|이에요|이죠|이세요|이니|이냐|이지|인가|이신가요|"
+    r"입니까|되나요|돼요|돼|인지\s*알려\s*(?:줘|주세요)))?"
+    r"[?!.\s]*"
+)
 
-# 한글 수사 나이 파싱용 사전 (전 연령 고유어 + 한자어 나이 표현)
-NATIVE_TENS = {
-    "스물": 20, "스무": 20, "서른": 30, "마흔": 40, "쉰": 50,
-    "예순": 60, "일흔": 70, "여든": 80, "아흔": 90,
-}
-NATIVE_ONES = {
-    "하나": 1, "한": 1, "둘": 2, "두": 2, "셋": 3, "세": 3,
-    "넷": 4, "네": 4, "다섯": 5, "여섯": 6, "일곱": 7, "여덟": 8, "아홉": 9,
-}
-SINO_TENS = {
-    "이십": 20, "삼십": 30, "사십": 40, "오십": 50,
-    "육십": 60, "칠십": 70, "팔십": 80, "구십": 90,
-}
-SINO_ONES = {"일": 1, "이": 2, "삼": 3, "사": 4, "오": 5, "육": 6, "칠": 7, "팔": 8, "구": 9}
+_KO_NUMS = SLOT_LEXICON["korean_numbers"]
+NATIVE_TENS: dict[str, int] = dict(_KO_NUMS["native_tens"])
+NATIVE_ONES: dict[str, int] = dict(_KO_NUMS["native_ones"])
+SINO_TENS: dict[str, int] = dict(_KO_NUMS["sino_tens"])
+SINO_ONES: dict[str, int] = dict(_KO_NUMS["sino_ones"])
+_NATIVE_TENS_PAT = "|".join(re.escape(k) for k in sorted(NATIVE_TENS, key=len, reverse=True))
+_NATIVE_ONES_PAT = "|".join(re.escape(k) for k in sorted(NATIVE_ONES, key=len, reverse=True))
+_SINO_TENS_PAT = "|".join(re.escape(k) for k in sorted(SINO_TENS, key=len, reverse=True))
+_SINO_ONES_PAT = "|".join(re.escape(k) for k in sorted(set(NATIVE_ONES) | set(SINO_ONES), key=len, reverse=True))
 NATIVE_AGE_RE = re.compile(
-    r"(스물|스무|서른|마흔|쉰|예순|일흔|여든|아흔)"
-    r"(하나|한|둘|두|셋|세|넷|네|다섯|여섯|일곱|여덟|아홉)?"
+    rf"({_NATIVE_TENS_PAT})(?:\s*({_NATIVE_ONES_PAT})|(?!\s*(?:{_NATIVE_ONES_PAT})))"
     r"(?!\s*(?:만\s*원|억|원|%|퍼센트|개|명|번|회|년|개월|시간|분))"
     r"(?=\s|$|[.,!?]|살|세|이|야|인데|넘)"
 )
-SINO_MIXED_AGE_RE = re.compile(
-    r"(이십|삼십|사십|오십|육십|칠십|팔십|구십)"
-    r"(하나|한|둘|두|셋|세|넷|네|다섯|여섯|일곱|여덟|아홉|일|이|삼|사|오|육|칠|팔|구)?"
-    r"(?=\s*(?:살|세|넘|노인|어르신))"
-)
+SINO_MIXED_AGE_RE = re.compile(rf"({_SINO_TENS_PAT})({_SINO_ONES_PAT})?(?=\s*(?:살|세|넘|노인|어르신))")
 
-# 구어체·별칭 → 표준 복지제도군 명칭 매핑 (@PROGRAM)
-PROGRAM_ALIASES = {
-    "노령연금": "기초연금",
-    "집맡기고받는연금": "주택연금",
-    "주택담보노후연금보증": "주택연금",
-    "실버론": "노후긴급자금",
-    "노후긴급자금대부": "노후긴급자금",
-    "문화누리": "통합문화이용권",
-    "문화누리카드": "통합문화이용권",
-    "치매약값": "치매치료관리비",
-    "방문요양": "노인장기요양보험",
-    "요양원": "노인장기요양보험",
-    "장기요양보험": "노인장기요양보험",
-    "장기요양": "노인장기요양보험",
-    "틀니임플란트": "틀니·임플란트",
-    "틀니": "틀니·임플란트",
-    "임플란트": "틀니·임플란트",
-    "요금감면": "요금감면",
-    "전기세감면": "요금감면",
-    "통신비감면": "요금감면",
-    "가스비감면": "요금감면",
+PROGRAM_ALIASES: dict[str, str] = dict(SLOT_LEXICON["program_aliases"])
+KNOWN_SERVICES: list[str] = list(SLOT_LEXICON["known_services"])
+LIFE_CYCLE_KEYWORDS: tuple[tuple[str, str], ...] = tuple(tuple(p) for p in SLOT_LEXICON["life_cycle_keywords"])
+HOUSEHOLD_KEYWORDS: tuple[tuple[str, str], ...] = tuple(tuple(p) for p in SLOT_LEXICON["household_keywords"])
+BENEFIT_KEYWORDS: tuple[tuple[str, str], ...] = tuple(tuple(p) for p in SLOT_LEXICON["benefit_keywords"])
+UNCONFIRMED_BENEFIT_RE = re.compile(
+    r"^(?:이면|라면|이라면|인가[요?]|인지|일까요|될까요|이?아니|이?아닌|이?아닙)"
+)
+HOUSING_KEYWORDS: tuple[tuple[str, str], ...] = tuple(tuple(p) for p in SLOT_LEXICON["housing_keywords"])
+UTILITY_KEYWORDS: tuple[tuple[str, str], ...] = tuple(tuple(p) for p in SLOT_LEXICON["utility_keywords"])
+CALLER_ROLE_KEYWORDS: dict[str, tuple[str, ...]] = {
+    role: tuple(kws) for role, kws in SLOT_LEXICON["caller_role_keywords"].items()
 }
 
-KNOWN_SERVICES = [
-    "기초연금", "주택연금", "노후긴급자금", "통합문화이용권", "요금감면",
-    "청년월세 특별지원", "청년월세지원", "청년도약계좌", "청년내일저축계좌",
-    "생계급여", "의료급여", "주거급여", "교육급여", "기초생활수급",
-    "부모급여", "아동수당", "첫만남이용권", "양육수당", "아이돌봄서비스",
-    "노인맞춤돌봄서비스", "노인장기요양보험", "노인일자리", "치매치료관리비",
-    "치매검사비", "틀니·임플란트", "무릎인공관절", "독감접종", "대상포진", "보청기",
-    "장애인활동지원", "장애인연금", "장애수당",
-    "긴급복지지원", "에너지바우처", "국민취업지원제도",
-    "실업급여", "구직급여", "국민내일배움카드",
-    "한부모가족지원", "산후조리비", "출산장려금", "출산지원금",
-]
+
+_SERVICE_CANDIDATES: tuple[tuple[str, str], ...] = tuple(
+    dict.fromkeys(
+        [(alias, std) for alias, std in PROGRAM_ALIASES.items() if len(alias) >= 3]
+        + [(svc.replace(" ", ""), svc) for svc in KNOWN_SERVICES if len(svc.replace(" ", "")) >= 3]
+    )
+)
+_KO_PARTICLE_TAIL_RE = re.compile(r"(?:이랑|하고|에서|으로|까지|부터|은|는|이|가|을|를|도|만|에|로|랑|요|예요|이에요)$")
+
+
+def _fuzzy_match_service_token(token: str, *, threshold: float = 0.85) -> Optional[str]:
+    """음성 인식(STT) 오타가 섞인 복지 제도명을 한글 자모 유사도로 표준 제도명에 보정한다."""
+    clean = token.replace(" ", "").strip()
+    if len(clean) < 3 or not re.fullmatch(r"[가-힣·]+", clean):
+        return None
+    if clean in PROGRAM_ALIASES:
+        return PROGRAM_ALIASES[clean]
+    for key, std in _SERVICE_CANDIDATES:
+        if clean == key:
+            return std
+    target_jamo = _to_jamo(clean)
+    best_std: Optional[str] = None
+    best_score = 0.0
+    for key, std in _SERVICE_CANDIDATES:
+        if abs(len(key) - len(clean)) > 1:
+            continue
+        score = difflib.SequenceMatcher(None, target_jamo, _to_jamo(key)).ratio()
+        if score > best_score and score >= threshold:
+            best_score = score
+            best_std = std
+    return best_std
 
 
 # 한 발화에 언급된 복지제도들을 등장 순서대로 모두 추출 (M5 다중 용건 대기열용)
 def extract_all_services_rule(text: str) -> list[str]:
-    service_focus = text.split("말고", 1)[1].strip() if "말고" in text else text
+    service_focus = search_topic_text(text)
     compact = service_focus.replace(" ", "")
     candidates: list[tuple[int, int, str]] = []
     for alias, std_name in PROGRAM_ALIASES.items():
@@ -362,6 +415,19 @@ def extract_all_services_rule(text: str) -> list[str]:
     for _, _, name in candidates:
         if name not in found:
             found.append(name)
+    if found:
+        return found
+
+    # 정확 일치가 없을 때만 음성(STT) 1~2자모 오타('기초연근'→'기초연금', '에너지바우쳐'→'에너지바우처') 보정
+    raw_tokens = re.findall(r"[가-힣·]{2,12}", service_focus)
+    stripped_tokens = [_KO_PARTICLE_TAIL_RE.sub("", t) for t in raw_tokens]
+    probes: list[str] = list(stripped_tokens)
+    for i in range(len(stripped_tokens) - 1):
+        probes.append(stripped_tokens[i] + stripped_tokens[i + 1])
+    for probe in probes:
+        matched = _fuzzy_match_service_token(probe, threshold=0.85)
+        if matched and matched not in found:
+            found.append(matched)
     return found
 
 
@@ -372,7 +438,112 @@ GWANGJU_METRO_RE = re.compile(
 )
 BARE_GWANGJU_RE = re.compile(r"(?<![가-힣])광주(?:시)?(?=\s|$|[.,!?]|에|의|로|이요|이에요|예요|입니다|살|거주)")
 BARE_GOSEONG_RE = re.compile(r"(?<![가-힣])고성(?:군)?(?=\s|$|[.,!?]|에|의|로|이요|이에요|예요|입니다|살|거주)")
-AMBIGUOUS_GU_NAMES = frozenset({"중구", "동구", "서구", "남구", "북구"})
+
+
+# 한글 음절을 초성·중성·종성 자모 시퀀스로 분해 (음성 STT 오인식 '음평구'↔'은평구' 유사도 비교용)
+def _to_jamo(word: str) -> str:
+    out: list[str] = []
+    for ch in word:
+        code = ord(ch)
+        if 0xAC00 <= code <= 0xD7A3:
+            idx = code - 0xAC00
+            cho = idx // 588
+            jung = (idx % 588) // 28
+            jong = idx % 28
+            out.append(chr(0x1100 + cho))
+            out.append(chr(0x1161 + jung))
+            if jong:
+                out.append(chr(0x11A7 + jong))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def is_valid_sigungu(name: Optional[str]) -> bool:
+    if not name:
+        return False
+    return name.strip() in VALID_SIGUNGU_SET
+
+
+def _suggest_similar_sigungu(raw: str, sido: Optional[str] = None) -> tuple[Optional[str], float]:
+    """미등록·오인식 시/군/구에 대해 어간(시·군·구 제외) 한글 자모 유사도 기준 가장 가까운 공식 지역명을 찾는다."""
+    target = raw.strip()
+    if len(target) < 2:
+        return None, 0.0
+    target_stem = target[:-1] if target[-1] in ("시", "군", "구") else target
+    target_jamo = _to_jamo(target_stem)
+    pool = (
+        SIDO_TO_SIGUNGU.get(sido, ())
+        if sido and sido in SIDO_TO_SIGUNGU and SIDO_TO_SIGUNGU[sido]
+        else tuple(VALID_SIGUNGU_SET)
+    )
+    best_name: Optional[str] = None
+    best_score = 0.0
+    for cand in pool:
+        if len(cand) < 2:
+            continue
+        cand_stem = cand[:-1] if cand[-1] in ("시", "군", "구") else cand
+        if not cand_stem:
+            continue
+        score = difflib.SequenceMatcher(None, target_jamo, _to_jamo(cand_stem)).ratio()
+        # 동일 접미사(구/군/시)는 동점 시 미세 우선 (단, 어간 유사도 자체는 훼손하지 않음)
+        rank_score = score + (0.01 if cand[-1] == target[-1] else 0.0)
+        if rank_score > best_score and score >= 0.70:
+            best_score = rank_score
+            best_name = cand
+    if not best_name:
+        return None, 0.0
+    if best_name in SUB_DISTRICTS:
+        parent_sido, parent_si = SUB_DISTRICTS[best_name]
+        return f"{parent_sido} {parent_si} {best_name}", min(1.0, best_score)
+    sidos = SIGUNGU_TO_SIDOS.get(best_name, [])
+    if len(sidos) == 1:
+        return f"{sidos[0]} {best_name}", min(1.0, best_score)
+    return best_name, min(1.0, best_score)
+
+
+def detect_invalid_region(
+    text: str,
+    slots: WelfareSlots,
+) -> Optional[str]:
+    """존재하지 않는 시·군·구(예: STT 오인식 '음평구') 또는 시·도/시·군·구 불일치를 감지해 확인 질문을 반환한다."""
+    # 1) 슬롯에 이미 들어온 시·군·구가 공식 행정구역에 없는 경우
+    if slots.region_sigungu:
+        sgg = slots.region_sigungu.strip()
+        if not is_valid_sigungu(sgg):
+            suggested, _ = _suggest_similar_sigungu(sgg, slots.region_sido)
+            if suggested:
+                return f"말씀하신 '{sgg}'는 확인되지 않는 지역명입니다. 혹시 '{suggested}'를 말씀하신 걸까요? 정확한 시·군·구 이름을 다시 말씀해 주세요."
+            return f"말씀하신 '{sgg}'는 등록된 행정구역에서 확인되지 않습니다. 살고 계신 시·도나 시·군·구 이름을 다시 말씀해 주세요."
+
+        # 2) 시·도와 시·군·구가 모두 있는데 서로 소속이 맞지 않는 경우 (예: '부산 은평구')
+        if slots.region_sido and slots.region_sido in SIDO_TO_SIGUNGU:
+            if sgg in SUB_DISTRICTS:
+                expected_sido = SUB_DISTRICTS[sgg][0]
+                if expected_sido != slots.region_sido:
+                    return f"'{sgg}'는 {expected_sido}에 속한 지역입니다. 거주하시는 시·도와 시·군·구 이름을 다시 확인해 주시겠어요?"
+            else:
+                valid_sidos = SIGUNGU_TO_SIDOS.get(sgg, [])
+                if valid_sidos and slots.region_sido not in valid_sidos:
+                    expected_str = " 또는 ".join(valid_sidos)
+                    return f"'{sgg}'는 {expected_str}에 속한 지역입니다. 거주하시는 시·도와 시·군·구 이름을 다시 확인해 주시겠어요?"
+        return None
+
+    # 3) 발화 원문에 미등록 '~구/~군/~시' 토큰이 들어온 경우 (STT 오인식 '음평구', '관진구' 등)
+    stripped = text.strip()
+    short_region_reply = len(stripped) <= 10 and stripped.endswith(("구", "군", "시", "구요", "군요", "시요"))
+    for match in INVALID_REGION_TOKEN_RE.finditer(text):
+        cand = match.group(1)
+        if cand in SIDO_MAP or cand in SIGUNGU_STOPWORDS or cand.endswith("가구") or is_valid_sigungu(cand):
+            continue
+        suggested, score = _suggest_similar_sigungu(cand, slots.region_sido)
+        if suggested and score >= 0.78:
+            return f"말씀하신 '{cand}'는 확인되지 않는 지역명입니다. 혹시 '{suggested}'를 말씀하신 걸까요? 정확한 시·군·구 이름을 다시 말씀해 주세요."
+        if short_region_reply:
+            if suggested:
+                return f"말씀하신 '{cand}'는 확인되지 않는 지역명입니다. 혹시 '{suggested}'를 말씀하신 걸까요? 정확한 시·군·구 이름을 다시 말씀해 주세요."
+            return f"말씀하신 '{cand}'는 등록된 행정구역에서 확인되지 않습니다. 살고 계신 시·도나 시·군·구 이름을 다시 말씀해 주세요."
+    return None
 
 
 # 동명이지역(광주·고성·공통 구 이름)이 시/도 단서 없이 단독 언급되면 1회 확인 질문 반환
@@ -399,13 +570,19 @@ def normalize_sido(raw: Optional[str]) -> Optional[str]:
     return SIDO_MAP.get(cleaned, cleaned)
 
 
-# 구어체·별칭 복지제도명을 표준 제도군 명칭으로 정규화 (@PROGRAM)
+# 구어체·별칭·STT 오타 복지제도명을 표준 제도군 명칭으로 정규화 (@PROGRAM)
 def normalize_program_name(raw: Optional[str]) -> Optional[str]:
     if not raw:
         return None
     compact = raw.replace(" ", "").strip()
     if compact in PROGRAM_ALIASES:
         return PROGRAM_ALIASES[compact]
+    for svc in KNOWN_SERVICES:
+        if compact == svc.replace(" ", ""):
+            return svc
+    fuzzy = _fuzzy_match_service_token(compact, threshold=0.82)
+    if fuzzy:
+        return fuzzy
     return raw.strip()
 
 
@@ -427,6 +604,48 @@ def parse_korean_age(text: str) -> Optional[int]:
         ones_token = m_sino.group(2) or ""
         ones = NATIVE_ONES.get(ones_token, SINO_ONES.get(ones_token, 0))
         return tens + ones
+    return None
+
+
+@dataclass(frozen=True)
+class BirthYearAge:
+    birth_year: int
+    reference_year: int
+    before_birthday: int
+    after_birthday: int
+
+    @property
+    def explanation(self) -> str:
+        if self.before_birthday == self.after_birthday:
+            return f"{self.reference_year}년에 태어난 분은 그해 만 0세입니다."
+        return (
+            f"{self.birth_year}년생은 {self.reference_year}년 기준 "
+            f"생일이 지나기 전에는 만 {self.before_birthday}세, "
+            f"생일 당일부터는 만 {self.after_birthday}세입니다."
+        )
+
+
+def birth_year_age(text: str, *, current_year: int | None = None) -> BirthYearAge | None:
+    birth_years = {int(match) for match in BIRTH_YEAR_RE.findall(text)}
+    reference_years = {int(match) for match in AGE_REFERENCE_YEAR_RE.findall(text)}
+    if len(birth_years) != 1 or len(reference_years) > 1:
+        return None
+    birth_year = birth_years.pop()
+    reference_year = (
+        reference_years.pop() if reference_years
+        else current_year if current_year is not None
+        else datetime.now(timezone(timedelta(hours=9))).year
+    )
+    age = reference_year - birth_year
+    if not 0 <= age <= 120:
+        return None
+    return BirthYearAge(birth_year, reference_year, max(0, age - 1), age)
+
+
+def birth_year_age_question(text: str) -> BirthYearAge | None:
+    question = AGE_REFERENCE_YEAR_RE.sub("", BIRTH_YEAR_RE.sub("", text)).strip()
+    if AGE_ONLY_QUESTION_RE.fullmatch(question):
+        return birth_year_age(text)
     return None
 
 
@@ -583,7 +802,38 @@ def _normalize_utility_type(raw: str) -> Optional[str]:
     return None
 
 
-# 정규식·사전으로 정형·구어체 슬롯을 선추출 (정정 표현 '말고'가 있으면 새 대상 우선)
+TOPIC_SWITCH_RE = re.compile(r"다른\s*(?:얘기|이야기|질문|주제)|별개로|그건\s*됐고")
+MEDICAL_SEARCH_TERMS = ("수술", "의료비")
+
+
+def search_topic_text(text: str) -> str:
+    corrected = text.split("말고", 1)[-1]
+    return TOPIC_SWITCH_RE.split(corrected)[-1].strip()
+
+
+def extract_search_topic_keywords(text: str) -> list[str]:
+    focus = "".join(search_topic_text(text).split())
+    return [
+        term for term in ("연금", "월세", "주거급여", "전기요금", "난방비", "장기요양", "수술", "의료비")
+        if term in focus
+    ]
+
+
+def starts_new_search_topic(text: str, previous: WelfareSlots | None, current: WelfareSlots) -> bool:
+    if previous is None:
+        return False
+    if TOPIC_SWITCH_RE.search(text) or ("말고" in text and current.query_keywords):
+        return True
+    if current.service_name and previous.service_name and current.service_name != previous.service_name:
+        return True
+    if not set(MEDICAL_SEARCH_TERMS).intersection(current.query_keywords):
+        return False
+    if previous.service_name or previous.query_keywords or previous.interest_theme:
+        former_topic = " ".join([previous.service_name or "", *previous.query_keywords, *previous.interest_theme])
+        return not any(term in former_topic for term in (*MEDICAL_SEARCH_TERMS, "신체건강", "의료급여"))
+    return False
+
+
 def extract_slots_rule(text: str) -> WelfareSlots:
     data: dict = {
         "region_sido": None,
@@ -600,12 +850,12 @@ def extract_slots_rule(text: str) -> WelfareSlots:
         "service_name": None,
         "interest_theme": [],
         "utility_type": None,
-        "query_keywords": [],
+        "query_keywords": extract_search_topic_keywords(text),
     }
 
     # 프로필 슬롯(지역·나이·가구 등)은 전체 문장에서 추출하고, 제도명만 'A 말고 B' 정정 시 B를 우선
     focus_text = text
-    service_focus = text.split("말고", 1)[1].strip() if "말고" in text else text
+    service_focus = search_topic_text(text)
 
     for alias, (sido, sgg) in REGION_ALIASES.items():
         if alias in focus_text:
@@ -631,68 +881,57 @@ def extract_slots_rule(text: str) -> WelfareSlots:
     if not data["region_sigungu"]:
         for m_sgg in SIGUNGU_RE.finditer(focus_text):
             cand = m_sgg.group(1)
-            if cand not in SIGUNGU_STOPWORDS and not cand.endswith(
+            if cand in SIGUNGU_STOPWORDS or cand.endswith("가구") or cand.endswith(
                 ("서울시", "부산시", "인천시", "대구시", "광주시", "대전시", "울산시", "세종시")
             ):
-                if not cand.endswith(("구", "군", "시")):
-                    cand = f"{cand}시"
+                continue
+            if not cand.endswith(("구", "군", "시")):
+                cand = f"{cand}시"
+            if cand in SUB_DISTRICTS:
+                parent_sido, parent_si = SUB_DISTRICTS[cand]
+                if not data["region_sido"]:
+                    data["region_sido"] = parent_sido
+                data["region_sigungu"] = parent_si
+                break
+            if is_valid_sigungu(cand):
                 data["region_sigungu"] = cand
                 break
 
-    age_val = parse_korean_age(focus_text)
-    if age_val is not None:
+    if age_range := birth_year_age(focus_text):
+        lower, upper = age_range.before_birthday, age_range.after_birthday
+        if age_to_age_band(lower) == age_to_age_band(upper):
+            data["age_band"] = age_to_age_band(upper)
+        if age_to_life_cycle(lower) == age_to_life_cycle(upper):
+            data["life_cycle"] = age_to_life_cycle(upper)
+    elif (age_val := parse_korean_age(focus_text)) is not None:
         data["age"] = age_val
         data["age_band"] = age_to_age_band(age_val)
         data["life_cycle"] = age_to_life_cycle(age_val)
 
     if not data["life_cycle"]:
-        for kw, val in [
-            ("임신", "임신·출산"), ("출산", "임신·출산"), ("아기 낳", "임신·출산"), ("산후", "임신·출산"),
-            ("영유아", "영유아"), ("신생아", "영유아"), ("어린이집", "영유아"),
-            ("아동", "아동"), ("초등학생", "아동"),
-            ("청소년", "청소년"), ("고등학생", "청소년"), ("중학생", "청소년"),
-            ("청년", "청년"), ("대학생", "청년"),
-            ("중장년", "중장년"),
-            ("노년", "노년"), ("노인", "노년"), ("어르신", "노년"), ("독거노인", "노년"), ("할머니", "노년"), ("할아버지", "노년"),
-        ]:
+        for kw, val in LIFE_CYCLE_KEYWORDS:
             if kw in focus_text:
                 data["life_cycle"] = val
                 break
 
     # 부정 표현('혼자 안 살')은 1인가구로 오탐하지 않음
     no_alone = bool(re.search(r"혼자\s*안\s*살", focus_text))
-    for kw, val in [
-        ("한부모", "한부모·조손"), ("조손", "한부모·조손"), ("혼자 키우", "한부모·조손"),
-        ("다자녀", "다자녀"), ("셋째", "다자녀"), ("아이 셋", "다자녀"), ("애가 셋", "다자녀"),
-        ("장애인", "장애인"), ("장애가", "장애인"),
-        ("다문화", "다문화·탈북민"), ("탈북", "다문화·탈북민"),
-        ("보훈", "보훈대상자"), ("국가유공자", "보훈대상자"),
-        ("부부", "부부가구"), ("영감이랑 둘이", "부부가구"), ("할멈이랑 둘이", "부부가구"),
-        ("자녀와 함께", "자녀동거"), ("아들이랑 같이", "자녀동거"), ("딸이랑 같이", "자녀동거"),
-        ("1인가구", "1인가구"), ("1인 가구", "1인가구"), ("독거", "1인가구"), ("혼자 살", "1인가구"), ("혼자 사", "1인가구"),
-        ("저소득", "저소득"), ("기초수급", "저소득"), ("차상위", "저소득"), ("기초생활수급", "저소득"),
-    ]:
+    for kw, val in HOUSEHOLD_KEYWORDS:
         if val == "1인가구" and no_alone:
             continue
         if kw in focus_text and val not in data["household_type"]:
             data["household_type"].append(val)
 
-    # 현재 수급 자격 (@BENEFIT) — '기초연금 받고 있어요' 등 보유 문맥 또는 명시 수급 계층만 추출
+    # 현재 수급 자격 (@BENEFIT)
     compact_focus = focus_text.replace(" ", "")
-    for kw, val in [
-        ("의료1종", "의료 1종"), ("의료급여1종", "의료 1종"),
-        ("의료2종", "의료 2종"), ("의료급여2종", "의료 2종"),
-        ("차상위", "차상위"), ("기초수급", "생계"), ("생계수급", "생계"),
-    ]:
-        if kw in compact_focus:
+    for kw, val in BENEFIT_KEYWORDS:
+        _, match, tail = compact_focus.partition(kw)
+        if match and not UNCONFIRMED_BENEFIT_RE.match(tail):
             data["benefit_status"] = val
             break
 
     # 주거 점유 형태 (@HOUSING)
-    for kw, val in [
-        ("임대아파트", "공공임대"), ("공공임대", "공공임대"), ("영구임대", "공공임대"), ("국민임대", "공공임대"),
-        ("내집", "자가"), ("자가", "자가"), ("전세", "전세"), ("월세", "월세"), ("세살아", "월세"), ("세사는데", "월세"),
-    ]:
+    for kw, val in HOUSING_KEYWORDS:
         if kw in compact_focus:
             data["housing_tenure"] = val
             break
@@ -711,23 +950,16 @@ def extract_slots_rule(text: str) -> WelfareSlots:
         data["dementia_dx"] = "검사 전"
 
     # 감면 대상 요금 항목 (@UTILITY)
-    for kw, val in [
-        ("전기세", "전기"), ("전기요금", "전기"),
-        ("가스비", "가스"), ("도시가스", "가스"), ("가스요금", "가스"),
-        ("수도세", "수도"), ("수도요금", "수도"),
-        ("휴대폰", "통신"), ("핸드폰", "통신"), ("통신비", "통신"), ("통신요금", "통신"),
-        ("수신료", "TV"), ("티비요금", "TV"),
-        ("지하철", "교통"), ("기차", "교통"), ("교통비", "교통"),
-    ]:
+    for kw, val in UTILITY_KEYWORDS:
         if kw in compact_focus:
             data["utility_type"] = val
             break
 
     # 문의자 역할 (caller_role)
-    if any(k in focus_text for k in ("복지사", "요양보호사", "이웃", "대신 전화")):
-        data["caller_role"] = "조력자"
-    elif any(k in focus_text for k in ("어머니", "아버지", "부모님", "할머니", "할아버지", "아내가", "남편이", "아이가")):
-        data["caller_role"] = "가족·대리인"
+    for role, kws in CALLER_ROLE_KEYWORDS.items():
+        if any(k in focus_text for k in kws):
+            data["caller_role"] = role
+            break
 
     # 제도명 추출: 'A 말고 B' 정정 발화는 B에서, 다중 언급 시 등장 순서 첫 번째 제도를 주 용건으로 선택
     found_services = extract_all_services_rule(text)

@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import CheckConstraint, UniqueConstraint, DateTime, Uuid, text, VARCHAR, Text, ForeignKey, BigInteger, Index
+from sqlalchemy import CheckConstraint, UniqueConstraint, DateTime, Uuid, text, VARCHAR, ForeignKey, BigInteger, Index
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -25,7 +25,6 @@ class Message(Base):
     parent_message_id: Mapped[UUID | None] = mapped_column(ForeignKey("messages.id", ondelete="SET NULL"))
     role: Mapped[str] = mapped_column(VARCHAR(20), nullable=False)
     modality: Mapped[str] = mapped_column(VARCHAR(20), nullable=False, server_default='TEXT')
-    content: Mapped[str | None] = mapped_column(Text, nullable=True)
     sequence_no: Mapped[int] = mapped_column(BigInteger, nullable=False)
     status: Mapped[str] = mapped_column(VARCHAR(20), nullable=False, server_default='PENDING')
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"), nullable=False)

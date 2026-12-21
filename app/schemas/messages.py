@@ -22,6 +22,7 @@ class MessageStatus(StrEnum):
 
 
 class MessageCreate(BaseModel):
+    call_mode: bool = False
     content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 

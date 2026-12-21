@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="ko">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>음성 상담 테스트 · moduro</title>
+
+    <link rel="icon" href="/demo-static/images/logo_symbol.png">
+    <link rel="stylesheet" href="/demo-static/css/index.css">
+
+    <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
+    <script defer src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.7.2/css/all.min.css">
+</head>
+<body class="grid h-dvh place-items-center bg-white p-3 font-sans text-zinc-900 antialiased">
+    <main class="flex h-full w-full max-w-2xl mx-auto flex-col overflow-hidden rounded-3xl border border-zinc-200 bg-white shadow-[0_10px_40px_0px_#16352c30]">
+        <header class="flex items-center justify-between gap-3 border-b border-zinc-100 px-5 py-4 sm:px-6">
+            <h1 class="flex items-center gap-2.5 text-base font-semibold tracking-tight">
+                <span class="grid size-8 place-items-center rounded-xl">
+                    <img src="/demo-static/images/logo_symbol.png" alt="logo" class="w-full h-full object-cover">
+                </span>
+                <img src="/demo-static/images/logo_text.png" alt="logo" class="h-8 object-cover">
+            </h1>
+            <div class="flex items-center gap-2">
+                <span class="hidden sm:inline font-mono text-xs text-zinc-500">테스트 UI (/api/v1 + /voice + /tts)</span>
+                <button id="new-chat" type="button"
+                        class="cursor-pointer rounded-lg border border-zinc-200 px-2.5 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-100">
+                    새 대화
+                </button>
+            </div>
+        </header>
+
+        <section id="messages" role="log" aria-label="대화 내용" class="flex h-full flex-1 flex-col gap-12 overflow-y-scroll px-5 py-6 sm:px-6"
+                 data-greeting="안녕하세요. 모두에게 힘이 되는 '모두로'의 AI 상담원입니다. 무엇을 도와드릴까요?"
+                 data-speech-worklet="/demo-static/js/speech-worklet.js">
+        </section>
+
+        <hr class="border-zinc-100 my-4">
+
+        <p id="voice-status" role="status" class="mx-5 mb-2 text-sm text-zinc-600 empty:hidden sm:mx-7"></p>
+        <form id="composer" class="m-4 mt-0 flex justify-center items-center gap-2 rounded-2xl border border-zinc-200 bg-zinc-50 p-2 focus-within:border-indigo-700 sm:mx-6 sm:mb-6">
+            <button id="microphone" type="button" aria-label="음성 입력" title="음성 입력" aria-pressed="false"
+                    class="grid size-10 shrink-0 cursor-pointer place-items-center rounded-xl text-indigo-900 hover:bg-indigo-50 aria-pressed:bg-indigo-900 aria-pressed:text-white focus-visible:outline-2 disabled:opacity-40">
+                <i class="fa-solid fa-microphone" aria-hidden="true"></i>
+            </button>
+            <input id="prompt" aria-label="메시지" placeholder="메시지를 입력하세요" autocomplete="off" required
+                   class="min-w-0 flex-1 bg-transparent py-2 text-base outline-none placeholder:text-zinc-500 disabled:opacity-50">
+            <button type="submit" aria-label="보내기" class="grid size-10 shrink-0 cursor-pointer place-items-center rounded-xl bg-indigo-900 text-white hover:bg-indigo-800 focus-visible:outline-2 focus-visible:outline-offset-2 disabled:cursor-wait disabled:opacity-40">
+                <i class="fa-solid fa-arrow-up" aria-hidden="true"></i>
+            </button>
+        </form>
+    </main>
+
+    <template id="typing">
+        <span role="status" aria-label="답변 대기 중" class="inline-flex h-5 items-center gap-1">
+            <span class="size-1.5 rounded-full bg-indigo-700 motion-safe:animate-bounce" style="animation-delay: 0ms"></span>
+            <span class="size-1.5 rounded-full bg-indigo-700 motion-safe:animate-bounce" style="animation-delay: 150ms"></span>
+            <span class="size-1.5 rounded-full bg-indigo-700 motion-safe:animate-bounce" style="animation-delay: 300ms"></span>
+        </span>
+    </template>
+    <script src="/demo-static/js/index.js"></script>
+    <script type="module" src="/demo-static/js/voice.js"></script>
+</body>
+</html>

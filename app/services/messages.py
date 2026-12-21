@@ -11,7 +11,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.schemas.agent import AskResponse
 from app.schemas.call_state import CallState
-from app.schemas.intent import extract_slots_rule, merge_slots
+from app.schemas.intent import extract_slots_rule, merge_slots, starts_new_search_topic
 from app.schemas.messages import MessageGenerationResponse, MessageResponse, MessageStatus
 from app.services.chat import sse_event
 from app.services.errors import ServiceError, llm_error, safe_diagnostic
@@ -48,7 +48,8 @@ class MessageService:
             seeded = None
             for role, text in history:
                 if role == 'user' and text:
-                    seeded = merge_slots(seeded, extract_slots_rule(text))
+                    current = extract_slots_rule(text)
+                    seeded = merge_slots(seeded, current, topic_changed=starts_new_search_topic(text, seeded, current))
             if seeded is not None:
                 state.sync_slot_states(seeded, source='inferred')
             self._call_states[conversation_id] = state
@@ -62,14 +63,14 @@ class MessageService:
 
     async def generate(
         self, conversation_id: UUID, token: str, *, content: str | None = None,
-        regenerate_id: UUID | None = None,
+        regenerate_id: UUID | None = None, call_mode: bool = False,
     ) -> MessageGenerationResponse:
-        user, assistant, task = await self._start(conversation_id, token, content, regenerate_id)
+        user, assistant, task = await self._start(conversation_id, token, content, regenerate_id, call_mode=call_mode)
         return await self._result(conversation_id, user, assistant, task)
 
     async def stream(
         self, conversation_id: UUID, token: str, *, content: str | None = None,
-        regenerate_id: UUID | None = None,
+        regenerate_id: UUID | None = None, call_mode: bool = False,
     ) -> AsyncIterator[str]:
         queue: asyncio.Queue[str] = asyncio.Queue()
         connected = True
@@ -78,7 +79,7 @@ class MessageService:
             if connected:
                 queue.put_nowait(event)
 
-        user, assistant, task = await self._start(conversation_id, token, content, regenerate_id, emit)
+        user, assistant, task = await self._start(conversation_id, token, content, regenerate_id, emit, call_mode=call_mode)
 
         async def events() -> AsyncIterator[str]:
             nonlocal connected
@@ -119,11 +120,14 @@ class MessageService:
     async def _start(
         self, conversation_id: UUID, token: str, content: str | None,
         regenerate_id: UUID | None, emit: Callable[[str], None] | None = None,
+        *, call_mode: bool = False,
     ) -> tuple[MessageResponse, MessageResponse, asyncio.Task[MessageResponse]]:
         user, assistant = await run_in_threadpool(
             self.repo.start, conversation_id, _hash_token(token), content, regenerate_id,
         )
-        task = asyncio.create_task(self._generate(conversation_id, user, assistant, emit))
+        task = asyncio.create_task(self._generate(
+            conversation_id, user, assistant, emit, update_topic=regenerate_id is None, call_mode=call_mode,
+        ))
         self._tasks[assistant.id] = (conversation_id, task)
         task.add_done_callback(lambda finished: self._forget(assistant.id, finished))
         return user, assistant, task
@@ -154,6 +158,7 @@ class MessageService:
     async def _generate(
         self, conversation_id: UUID, user: MessageResponse, assistant: MessageResponse,
         emit: Callable[[str], None] | None,
+        *, update_topic: bool = True, call_mode: bool = False,
     ) -> MessageResponse:
         started = await run_in_threadpool(
             self.repo.transition, conversation_id, assistant.id, MessageStatus.PROCESSING,
@@ -164,7 +169,11 @@ class MessageService:
         try:
             history = await run_in_threadpool(self.repo.history, conversation_id, user.sequence_no)
             call_state = self._get_or_init_call_state(conversation_id, history)
-            answer = await self._answer(user, assistant, history, call_state, emit)
+            response = await self._answer(user, assistant, history, call_state, emit, call_mode=call_mode)
+            completed = await run_in_threadpool(
+                self.repo.transition, conversation_id, assistant.id, MessageStatus.COMPLETED, response.answer,
+                conversation_topic=response.conversation_topic if update_topic else None,
+            )
         except Exception as exc:
             failed = await run_in_threadpool(
                 self.repo.transition, conversation_id, assistant.id, MessageStatus.FAILED,
@@ -172,26 +181,25 @@ class MessageService:
             if failed is None:
                 return await self._get_required(conversation_id, assistant.id)
             raise llm_error(exc) from exc
-        completed = await run_in_threadpool(
-            self.repo.transition, conversation_id, assistant.id, MessageStatus.COMPLETED, answer,
-        )
         return completed or await self._get_required(conversation_id, assistant.id)
 
     async def _answer(
         self, user: MessageResponse, assistant: MessageResponse, history: list[tuple[str, str]],
         call_state: CallState, emit: Callable[[str], None] | None,
-    ) -> str:
+        *, call_mode: bool = False,
+    ) -> AskResponse:
         async with aclosing(self.agent.ask(
             user.content or '', request_id=str(assistant.id), history=history, call_state=call_state,
+            call_mode=call_mode,
         )) as events:
             async for event in events:
                 name, _, payload = event.partition('\ndata: ')
-                if name == 'event: delta' and emit is not None:
+                if name in ('event: ack', 'event: delta') and emit is not None:
                     emit(event)
                 if name == 'event: done':
                     response = AskResponse.model_validate_json(payload)
                     if response.status == 'completed':
-                        return response.answer
+                        return response
                     break
                 if name == 'event: error':
                     break

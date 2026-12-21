@@ -12,8 +12,12 @@ import re
 from threading import Lock
 from typing import TYPE_CHECKING, Any
 
+from app.rag.debug import record, search_stage
+from app.services.errors import ServiceError
+
 if TYPE_CHECKING:
     from app.core.settings import Settings
+    from app.rag.tools.hybrid import HybridWelfareSearch
     from app.repositories.welfares import WelfareRepository
     from app.schemas.intent import WelfareSlots
 
@@ -93,9 +97,12 @@ def _extract_search_tokens(
 
 # 복지서비스 조회·조합·근거 포맷 담당 서비스 (인수인계서 Service 계층)
 class WelfareService:
-    def __init__(self, repo: WelfareRepository, settings: Settings) -> None:
+    def __init__(
+        self, repo: WelfareRepository, settings: Settings, *, hybrid: HybridWelfareSearch | None = None,
+    ) -> None:
         self.repo = repo
         self.settings = settings
+        self.hybrid = hybrid
         self.lock = Lock()
         self.schema_verified = False
 
@@ -120,10 +127,29 @@ class WelfareService:
         *,
         query: str = "",
         limit: int = 3,
+        expansions: tuple[str, ...] = (),
     ) -> list[dict[str, Any]]:
+        if self.hybrid is not None:
+            hits = self.hybrid.search(slots, query=query, limit=limit, expansions=expansions)
+            if hits is not None:
+                if hits:
+                    urls = {}
+                    try:
+                        urls = self.repo.policy_urls(
+                            [hit["serv_id"] for hit in hits if hit["source"] == "중앙부처"],
+                            [hit["serv_id"] for hit in hits if hit["source"] == "지자체"],
+                        )
+                    except ServiceError as exc:
+                        record("policy_url_lookup", "failed", error=type(exc).__name__)
+                    for hit in hits:
+                        hit["url"] = urls.get((hit["source"], hit["serv_id"]))
+                return hits
+
         try:
-            self.ensure_schema()
+            with search_stage("schema_check"):
+                self.ensure_schema()
         except Exception:
+            record("fallback", "completed", reason="schema_check_failed")
             return []
 
         tokens = _extract_search_tokens(
@@ -145,32 +171,53 @@ class WelfareService:
         allowed_sggs = GWANGJU_DISTRICTS if (slots.region_sido == "광주광역시" and not sgg_db) else ()
         excluded_sggs = GWANGJU_DISTRICTS if (slots.region_sido == "전라남도" and not sgg_db) else ()
 
-        raw_central = self.repo.search_central(
-            tokens=tokens, life_kw=life_kw, hh_kw=hh_kw, theme_kw=theme_kw, limit=limit
-        )
-        raw_regional = (
-            self.repo.search_regional(
-                sido=sido_db,
-                sgg=sgg_db,
-                allowed_sggs=allowed_sggs,
-                excluded_sggs=excluded_sggs,
-                tokens=tokens,
-                life_kw=life_kw,
-                hh_kw=hh_kw,
-                theme_kw=theme_kw,
-                limit=limit,
-            )
-            if has_region
-            else []
+        record(
+            "prepare_query", "completed", token_count=len(tokens), db_token_count=min(len(tokens), 2),
+            has_life_cycle=bool(life_kw), has_household_type=bool(hh_kw), has_theme=bool(theme_kw),
+            has_province=bool(sido_db), has_district=bool(sgg_db),
+            allowed_district_count=len(allowed_sggs), excluded_district_count=len(excluded_sggs),
         )
 
-        central_hits = [self._normalize_central(r) for r in raw_central]
-        regional_hits = [self._normalize_regional(r) for r in raw_regional]
+        with search_stage("central_lookup", method="ilike", limit=limit) as result:
+            raw_central = self.repo.search_central(
+                tokens=tokens, life_kw=life_kw, hh_kw=hh_kw, theme_kw=theme_kw, limit=limit
+            )
+            result["candidate_count"] = len(raw_central)
+        raw_regional = []
+        if has_region:
+            with search_stage("regional_lookup", method="ilike", limit=limit) as result:
+                raw_regional = self.repo.search_regional(
+                    sido=sido_db,
+                    sgg=sgg_db,
+                    allowed_sggs=allowed_sggs,
+                    excluded_sggs=excluded_sggs,
+                    tokens=tokens,
+                    life_kw=life_kw,
+                    hh_kw=hh_kw,
+                    theme_kw=theme_kw,
+                    limit=limit,
+                )
+                result["candidate_count"] = len(raw_regional)
+        else:
+            record("regional_lookup", "skipped", reason="no_region")
+
+        with search_stage("normalize_candidates") as result:
+            central_hits = [self._normalize_central(r) for r in raw_central]
+            regional_hits = [self._normalize_regional(r) for r in raw_regional]
+            result["candidates"] = [
+                {"serv_id": hit["serv_id"], "source": hit["source"], "score": hit["score"]}
+                for hit in central_hits + regional_hits
+            ]
 
         # 핵심 키워드 직접 매칭 결과가 있으면 무관한 저득점 노이즈 제거
-        if any(h["score"] >= 60 for h in central_hits + regional_hits):
+        strong_match = any(h["score"] >= 60 for h in central_hits + regional_hits)
+        if strong_match:
             central_hits = [h for h in central_hits if h["score"] >= 40]
             regional_hits = [h for h in regional_hits if h["score"] >= 40]
+        record(
+            "filter_candidates", "completed", minimum_score=40 if strong_match else None,
+            central_count=len(central_hits), regional_count=len(regional_hits),
+        )
 
         if regional_hits and not central_hits:
             ordered = regional_hits
@@ -187,6 +234,7 @@ class WelfareService:
                 combined.append(row)
             if len(combined) >= limit:
                 break
+        record("select_evidence", "completed", hit_count=len(combined), limit=limit)
         return combined
 
     def _normalize_central(self, r: dict[str, Any]) -> dict[str, Any]:
@@ -194,6 +242,7 @@ class WelfareService:
             "source": "중앙부처",
             "serv_id": r["serv_id"],
             "serv_nm": r["serv_nm"],
+            "url": (r.get("serv_dtl_link") or "").strip() or None,
             "org": r["jur_mnof_nm"] or "중앙부처",
             "region": "전국",
             "contact": r["contact"] or "129",
@@ -210,6 +259,7 @@ class WelfareService:
             "source": "지자체",
             "serv_id": r["serv_id"],
             "serv_nm": r["serv_nm"],
+            "url": (r.get("serv_dtl_link") or "").strip() or None,
             "org": r["biz_chr_dept_nm"] or f"{r['ctpv_nm'] or ''} {r['sgg_nm'] or ''}".strip(),
             "region": f"{r['ctpv_nm'] or ''} {r['sgg_nm'] or '광역'}".strip(),
             "contact": _extract_detail_contact(r["extra_detail"]) or "관할 주민센터 또는 129",

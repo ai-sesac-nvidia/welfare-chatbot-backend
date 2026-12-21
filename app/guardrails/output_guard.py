@@ -11,14 +11,20 @@ LLM이 생성한 답변이 사용자에게 전달되기 전에 아래 항목을 
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from langchain.agents.middleware import AgentState, after_agent
 from langchain.messages import AIMessage
 from langgraph.runtime import Runtime
 
 from app.guardrails.input_guard import CONTROL_CHAR, GuardrailError, mask_pii
+
+_GUARDRAIL_MSGS = json.loads(
+    (Path(__file__).resolve().parent.parent / "policies" / "guardrail_messages.json").read_text(encoding="utf-8")
+)["output_guard"]
 
 # 외부 패키지 의존성을 늘리지 않기 위해 표준 re로 CJK 한자 유니코드 범위 감지
 HAN_CHARACTER = re.compile(r"[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]")
@@ -79,9 +85,7 @@ AWKWARD_HONORIFIC = (
     (re.compile(r"친구님"), "고객님"),
     (re.compile(r"어르신님"), "어르신"),
 )
-ELIGIBILITY_DISCLAIMER = (
-    "정확한 지원 여부와 기준은 주소지 주민센터나 129 심사로 최종 확인해 주세요."
-)
+ELIGIBILITY_DISCLAIMER = _GUARDRAIL_MSGS["eligibility_disclaimer"]
 
 # 출처 표기 및 구어체 출력 정리용 패턴 (마크다운·표·URL·근거 태그 제거)
 SOURCE_TAG = re.compile(r"\[(?:출처\s*:\s*)?([A-Z]{2,6}-?\d{3,12})\]")
@@ -92,22 +96,20 @@ MD_SYNTAX_RE = re.compile(r"(?:[*_`~#※]+|^\s*[-•*]\s+|^\s*\d+\.\s+|\|)", re.
 
 MAX_OUTPUT_CHARS = 220
 MAX_OUTPUT_SENTENCES = 3
-FALLBACK_HAN_MSG = "죄송합니다. 이해하기 쉬운 우리말로 다시 안내해 드릴게요. 한 번 더 말씀해 주시겠어요?"
-FALLBACK_LEAK_MSG = "죄송합니다. 안내 문구를 정리하는 중 문제가 발생했습니다. 궁금하신 복지 내용을 다시 말씀해 주세요."
-FALLBACK_EMPTY_MSG = "죄송합니다. 답변을 생성하지 못했습니다. 질문을 조금만 더 자세히 말씀해 주시겠어요?"
-FALLBACK_FORBIDDEN_CLAIM_MSG = (
-    "개별 진단이나 등급 판정, 신청 정보 변경은 안내 도우미가 직접 확정하거나 처리할 수 없습니다. "
-    "정확한 확인은 주소지 주민센터나 보건복지상담센터 129로 문의해 주세요. 번호는 129입니다."
-)
+FALLBACK_HAN_MSG = _GUARDRAIL_MSGS["fallback_han"]
+FALLBACK_LEAK_MSG = _GUARDRAIL_MSGS["fallback_leak"]
+FALLBACK_EMPTY_MSG = _GUARDRAIL_MSGS["fallback_empty"]
+FALLBACK_FORBIDDEN_CLAIM_MSG = _GUARDRAIL_MSGS["fallback_forbidden_claim"]
 
 
-# 출력 검사·정제 결과 컨테이너
+# 출력 검사·정제 결과 컨테이너 (v2.3 P9 금지 단정어 검출 시 재생성 1회 트리거 플래그 포함)
 @dataclass
 class OutputCheckResult:
     text: str
     modified: bool = False
     warnings: list[str] = field(default_factory=list)
     verified_source_ids: list[str] = field(default_factory=list)
+    needs_regeneration: bool = False
 
 
 # 스트리밍 중 개별 청크의 즉시 차단 사유(한자·내부 태그) 확인 (정상이면 None)
@@ -155,6 +157,7 @@ def validate_and_sanitize_output(
     *,
     allowed_source_ids: set[str] | None = None,
     raise_on_han: bool = True,
+    raise_on_forbidden_claim: bool = True,
 ) -> OutputCheckResult:
     if not isinstance(text, str) or not text.strip():
         return OutputCheckResult(text=FALLBACK_EMPTY_MSG, modified=True, warnings=["empty_output"])
@@ -179,9 +182,17 @@ def validate_and_sanitize_output(
             raise GuardrailError(FALLBACK_HAN_MSG)
         warnings.append("han_character_detected")
 
-    # 4. 원칙 4: 의료 진단·장기요양 등급·대리 처리 완료 단정 차단
+    # 4. 원칙 4: 의료 진단·장기요양 등급·대리 처리 완료 단정 차단 (v2.3: 재생성 허용 시 플래그 반환)
     if FORBIDDEN_DIAGNOSIS_OR_ACTION.search(cleaned):
-        raise GuardrailError(FALLBACK_FORBIDDEN_CLAIM_MSG)
+        if raise_on_forbidden_claim:
+            raise GuardrailError(FALLBACK_FORBIDDEN_CLAIM_MSG)
+        return OutputCheckResult(
+            text=FALLBACK_FORBIDDEN_CLAIM_MSG,
+            modified=True,
+            warnings=warnings + ["forbidden_diagnosis_or_action"],
+            verified_source_ids=verified_sources,
+            needs_regeneration=True,
+        )
 
     # 4-1. 3.3E: 금지 슬롯 4종(민감번호·정확한 소득액·병명/복약·상세주소/성명) 요구 문장 제거·대체
     if FORBIDDEN_SLOT_REQUEST.search(cleaned):
@@ -258,6 +269,7 @@ def validate_and_sanitize_output(
         modified=(cleaned != original),
         warnings=warnings,
         verified_source_ids=verified_sources,
+        needs_regeneration=had_guarantee,
     )
 
 

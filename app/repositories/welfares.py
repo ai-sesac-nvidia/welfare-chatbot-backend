@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import Integer, case, cast, func, inspect, or_, select
+from sqlalchemy import Integer, case, cast, func, inspect, literal, or_, select, union_all
 from sqlalchemy.orm import Session
 
 from app.models.welfare import (
@@ -77,6 +77,18 @@ class WelfareRepository:
     def check_schema(self) -> dict[str, Any]:
         return schema_check(self.db)
 
+    def policy_urls(
+        self, central_ids: list[str], regional_ids: list[str],
+    ) -> dict[tuple[str, str], str | None]:
+        query = union_all(
+            select(literal("중앙부처"), CentralWelfareList.serv_id, CentralWelfareList.serv_dtl_link)
+            .where(CentralWelfareList.serv_id.in_(central_ids)),
+            select(literal("지자체"), RegionalWelfareList.serv_id, RegionalWelfareList.serv_dtl_link)
+            .where(RegionalWelfareList.serv_id.in_(regional_ids)),
+        )
+        with self.db.read() as conn:
+            return {(source, serv_id): (url or "").strip() or None for source, serv_id, url in conn.execute(query)}
+
     # 중앙부처 복지 목록·상세 ORM 읽기 전용 조회
     def search_central(
         self,
@@ -123,6 +135,7 @@ class WelfareRepository:
             select(
                 CentralWelfareList.serv_id,
                 CentralWelfareList.serv_nm,
+                CentralWelfareList.serv_dtl_link,
                 CentralWelfareList.jur_mnof_nm,
                 func.coalesce(CentralWelfareDetail.rprs_ctadr, CentralWelfareList.rprs_ctadr).label("contact"),
                 func.coalesce(CentralWelfareDetail.wlfare_info_outl_cn, CentralWelfareList.serv_dgst).label("summary"),
@@ -205,6 +218,7 @@ class WelfareRepository:
             select(
                 RegionalWelfareList.serv_id,
                 RegionalWelfareList.serv_nm,
+                RegionalWelfareList.serv_dtl_link,
                 RegionalWelfareList.ctpv_nm,
                 RegionalWelfareList.sgg_nm,
                 RegionalWelfareList.biz_chr_dept_nm,

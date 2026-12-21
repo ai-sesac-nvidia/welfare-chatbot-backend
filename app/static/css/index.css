@@ -1,0 +1,31 @@
+@import url('https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,200..800&family=Climate+Crisis:YEAR@1979..2050&family=Noto+Sans+KR:wght@100..900&family=Noto+Sans:ital,wght@0,100..900;1,100..900&family=Paytone+One&family=Poetsen+One&family=Racing+Sans+One&family=Shrikhand&display=swap');
+
+
+body {
+    font-family: 'Bricolage Grotesque', sans-serif, "Noto Sans KR", "Noto Sans", sans-serif;
+}
+
+#messages::-webkit-scrollbar {
+    width: 4px;
+}
+
+#messages::-webkit-scrollbar-track {
+    background: transparent;
+}
+
+#messages::-webkit-scrollbar-thumb {
+    background: #b8bacb;
+    border-radius: 999px;
+}
+
+#messages::-webkit-scrollbar-thumb:hover {
+    background: #8286a3;
+}
+
+@supports not selector(::-webkit-scrollbar) {
+    #messages {
+        scrollbar-width: thin;
+        scrollbar-color: #b8bacb transparent;
+    }
+}
+

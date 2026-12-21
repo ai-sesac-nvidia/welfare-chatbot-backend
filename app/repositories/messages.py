@@ -3,12 +3,13 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from sqlalchemy import Connection, func, insert, select, update
+from sqlalchemy import Connection, RowMapping, case, func, insert, select, update
 
+from app.db.message_checkpoints import MessageCheckpoints
 from app.models.conversation import Conversation
 from app.models.message import Message
 from app.models.session import ClientSession
-from app.schemas.conversations import ConversationStatus
+from app.schemas.conversations import ConversationStatus, ConversationTopic
 from app.schemas.messages import MessageResponse, MessageRole, MessageStatus
 from app.services.errors import ServiceError
 
@@ -16,13 +17,14 @@ if TYPE_CHECKING:
     from app.db.connection import Database
 
 
-_MESSAGE_FIELDS = (Message.id, Message.role, Message.content, Message.sequence_no, Message.status)
+_MESSAGE_FIELDS = (Message.id, Message.role, Message.sequence_no, Message.status)
 _IN_PROGRESS = (MessageStatus.PENDING, MessageStatus.PROCESSING)
 
 
 class MessageRepository:
-    def __init__(self, db: Database) -> None:
+    def __init__(self, db: Database, checkpoint_key: str) -> None:
         self.db = db
+        self.checkpoints = MessageCheckpoints(checkpoint_key)
 
     def list(self, conversation_id: UUID) -> list[MessageResponse]:
         query = (
@@ -31,7 +33,8 @@ class MessageRepository:
             .order_by(Message.sequence_no)
         )
         with self.db.read() as conn:
-            return [MessageResponse.model_validate(row) for row in conn.execute(query).mappings()]
+            rows = conn.execute(query).mappings().all()
+            return [self._response(conn, conversation_id, row) for row in rows]
 
     def get(self, conversation_id: UUID, message_id: UUID) -> MessageResponse | None:
         query = select(*_MESSAGE_FIELDS).where(
@@ -40,7 +43,7 @@ class MessageRepository:
         )
         with self.db.read() as conn:
             row = conn.execute(query).mappings().one_or_none()
-            return MessageResponse.model_validate(row) if row is not None else None
+            return self._response(conn, conversation_id, row) if row is not None else None
 
     def start(
         self, conversation_id: UUID, token_hash: str, content: str | None,
@@ -90,8 +93,7 @@ class MessageRepository:
             self._touch_conversation(conn, conversation_id)
             return user, assistant
 
-    @staticmethod
-    def _get_prompt(conn: Connection, conversation_id: UUID, message_id: UUID) -> MessageResponse:
+    def _get_prompt(self, conn: Connection, conversation_id: UUID, message_id: UUID) -> MessageResponse:
         assistant = Message.__table__.alias('assistant')
         query = (
             select(*_MESSAGE_FIELDS)
@@ -106,33 +108,52 @@ class MessageRepository:
         row = conn.execute(query).mappings().one_or_none()
         if row is None:
             raise ServiceError('MESSAGE_NOT_FOUND')
-        return MessageResponse.model_validate(row)
+        return self._response(conn, conversation_id, row)
 
-    @staticmethod
+    def _response(self, conn: Connection, conversation_id: UUID, row: RowMapping) -> MessageResponse:
+        content = self.checkpoints.load(self.checkpoints.bind(conn), conversation_id, row.id)
+        return MessageResponse.model_validate(dict(row, content=content))
+
     def _insert(
-        conn: Connection, conversation_id: UUID, parent_id: UUID | None, role: MessageRole,
+        self, conn: Connection, conversation_id: UUID, parent_id: UUID | None, role: MessageRole,
         content: str | None, sequence_no: int, status: MessageStatus,
     ) -> MessageResponse:
         query = (
             insert(Message)
             .values(
                 conversation_id=conversation_id, parent_message_id=parent_id, role=role,
-                content=content, sequence_no=sequence_no, status=status,
+                sequence_no=sequence_no, status=status,
             )
             .returning(*_MESSAGE_FIELDS)
         )
-        return MessageResponse.model_validate(conn.execute(query).mappings().one())
+        row = conn.execute(query).mappings().one()
+        if content is not None:
+            self.checkpoints.save(self.checkpoints.bind(conn), conversation_id, row.id, content)
+        return MessageResponse.model_validate(dict(row, content=content))
 
     @staticmethod
-    def _touch_conversation(conn: Connection, conversation_id: UUID) -> None:
-        conn.execute(
-            update(Conversation).where(Conversation.id == conversation_id).values(updated_at=func.now())
-        )
+    def _touch_conversation(
+        conn: Connection, conversation_id: UUID, *, topic: ConversationTopic | None = None,
+    ) -> None:
+        query = update(Conversation).where(Conversation.id == conversation_id).values(updated_at=func.now())
+        if topic is not None:
+            legacy_auto_title = (
+                (Conversation.title == "복지제도 추천")
+                & Conversation.summary.startswith("복지제도 추천. 검색 근거:")
+            )
+            query = query.where(Conversation.deleted_at.is_(None)).values(
+                title=case(
+                    (func.nullif(func.btrim(Conversation.title), "").is_(None) | legacy_auto_title, topic.title),
+                    else_=Conversation.title,
+                ),
+                summary=topic.summary,
+            )
+        conn.execute(query)
 
     def history(self, conversation_id: UUID, before: int) -> list[tuple[str, str]]:
         assistant = Message.__table__.alias('assistant')
         latest_answer = (
-            select(assistant.c.content)
+            select(assistant.c.id)
             .where(
                 assistant.c.conversation_id == Message.conversation_id,
                 assistant.c.parent_message_id == Message.id,
@@ -144,7 +165,7 @@ class MessageRepository:
             .scalar_subquery()
         )
         query = (
-            select(Message.content, latest_answer)
+            select(Message.id, latest_answer)
             .where(
                 Message.conversation_id == conversation_id, Message.sequence_no < before,
                 Message.role == MessageRole.USER, Message.status == MessageStatus.COMPLETED,
@@ -153,13 +174,21 @@ class MessageRepository:
             .order_by(Message.sequence_no)
         )
         with self.db.read() as conn:
-            return [
-                turn for user, answer in conn.execute(query) if user and answer
-                for turn in (('user', user), ('assistant', answer))
-            ]
+            pairs = conn.execute(query).all()
+            saver = self.checkpoints.bind(conn)
+            history = []
+            for user_id, answer_id in pairs:
+                if answer_id is None:
+                    continue
+                user = self.checkpoints.load(saver, conversation_id, user_id)
+                answer = self.checkpoints.load(saver, conversation_id, answer_id)
+                if user and answer:
+                    history.extend((('user', user), ('assistant', answer)))
+            return history
 
     def transition(
         self, conversation_id: UUID, message_id: UUID, status: MessageStatus, content: str | None = None,
+        *, conversation_topic: ConversationTopic | None = None,
     ) -> MessageResponse | None:
         allowed = {
             MessageStatus.PROCESSING: (MessageStatus.PENDING,),
@@ -174,13 +203,15 @@ class MessageRepository:
                 Message.role == MessageRole.ASSISTANT, Message.deleted_at.is_(None),
                 Message.status.in_(allowed),
             )
-            .values(status=status, content=content, updated_at=func.now())
+            .values(status=status, updated_at=func.now())
             .returning(*_MESSAGE_FIELDS)
         )
         with self.db.write() as conn:
             row = conn.execute(query).mappings().one_or_none()
             if row is None:
                 return None
+            if content is not None:
+                self.checkpoints.save(self.checkpoints.bind(conn), conversation_id, message_id, content)
             if status == MessageStatus.COMPLETED:
-                self._touch_conversation(conn, conversation_id)
-            return MessageResponse.model_validate(row)
+                self._touch_conversation(conn, conversation_id, topic=conversation_topic)
+            return MessageResponse.model_validate(dict(row, content=content))

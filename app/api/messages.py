@@ -51,6 +51,7 @@ def _message_not_found() -> HTTPException:
 async def _generation_response(
     request: Request, response: Response, messages: MessageService, conversation_id: UUID,
     token: str, *, content: str | None = None, regenerate_id: UUID | None = None,
+    call_mode: bool = False,
 ) -> MessageGenerationResponse | StreamingResponse:
     for media_range in request.headers.get('accept', '').split(','):
         media_type, *params = media_range.lower().split(';')
@@ -63,13 +64,13 @@ async def _generation_response(
                 continue
         except ValueError:
             continue
-        events = await messages.stream(conversation_id, token, content=content, regenerate_id=regenerate_id)
+        events = await messages.stream(conversation_id, token, content=content, regenerate_id=regenerate_id, call_mode=call_mode)
         return StreamingResponse(
             events, media_type='text/event-stream',
             headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no', 'Vary': 'Accept'},
         )
     response.headers['Vary'] = 'Accept'
-    return await messages.generate(conversation_id, token, content=content, regenerate_id=regenerate_id)
+    return await messages.generate(conversation_id, token, content=content, regenerate_id=regenerate_id, call_mode=call_mode)
 
 
 @router.post('', response_model=MessageGenerationResponse, responses=_STREAM_RESPONSE)
@@ -78,7 +79,7 @@ async def send_message(
     request: Request, response: Response,
 ) -> MessageGenerationResponse | StreamingResponse:
     _require_open(conversation)
-    return await _generation_response(request, response, messages, conversation.id, token, content=body.content)
+    return await _generation_response(request, response, messages, conversation.id, token, content=body.content, call_mode=body.call_mode)
 
 
 @router.get('')
